@@ -34,6 +34,7 @@
 
 ### Language and TLC parity
 
+- A `TypeOK` that types a variable by an infinite set, such as `kept \in SUBSET Nat`, leaves the type to Init and Next, as for a variable `TypeOK` does not name, instead of stopping generation, and is still checked as written.
 - `POSTCONDITION` is evaluated once the check is done, as in TLC, and TLCExt's `CounterExample`, `ToTrace` and `Trace` work.
 - Recursive operators and functions that recurse on a state's values run as loops instead of being unrolled, so `MCbtree` and `TLCSailfish1` now generate.
 - Subexpression selectors (`Q!(2)`, `Q!@`, labels, `!<<`, `!:`) evaluate as in TLC. Operator symbols a spec defines, binds or substitutes with `WITH` are the ones called, and named instances of standard modules (`Q == INSTANCE Sequences`) work.

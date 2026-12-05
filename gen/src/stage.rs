@@ -6251,6 +6251,13 @@ impl<'a> Gen<'a> {
                         match &base {
                             Some(list) => Ok(list.binary_search(x).is_ok()),
                             None if x.member(b)? => Ok(true),
+                            // an integer outside Nat, such as -1, TLC tests as outside it,
+                            // with no error
+                            None if matches!(x, CV::Int(_))
+                                && matches!(b, CV::Sym(s) if matches!(**s, Sym::Nat)) =>
+                            {
+                                Ok(false)
+                            }
                             None => Err(format!(
                                 "{x} may be a member of a subset of {b} it is not in"
                             )),

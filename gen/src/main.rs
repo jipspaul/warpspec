@@ -2918,6 +2918,15 @@ fn compile_staged(
                         notes.push(format!("{v}: the invariant's set has no encoding ({m})"));
                         continue;
                     }
+                    // an infinite set no packed type lists, such as `SUBSET Nat`, leaves the
+                    // type to Init and Next as well, widened from the values they store, and
+                    // the invariant is still checked as written
+                    Err(m) if m.contains("cannot enumerate the infinite set") => {
+                        notes.push(format!(
+                            "{v}: the invariant's set is infinite, so Init and Next type it ({m})"
+                        ));
+                        continue;
+                    }
                     Err(m) => bail!("{v}: {m}"),
                 }
                 break;

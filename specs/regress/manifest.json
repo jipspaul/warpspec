@@ -6199,6 +6199,22 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/TypeOkInfinite.tla",
+      "models": [
+        {
+          "path": "specs/regress/TypeOkInfinite.cfg",
+          "result": "success",
+          "distinctStates": 15,
+          "totalStates": 15,
+          "stateDepth": 4
+        },
+        {
+          "path": "specs/regress/TypeOkInfiniteBad.cfg",
+          "result": "safety failure: TypeOK"
+        }
+      ]
     }
   ]
 }

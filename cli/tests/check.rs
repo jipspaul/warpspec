@@ -11691,3 +11691,33 @@ fn review_rejections_exit_as_tlc_does() {
         assert_eq!(out.status.code(), Some(10), "{assume}: {}", stdout(&out));
     }
 }
+
+/// A TypeOK that types a variable by an infinite set, `SUBSET Nat`, `[S -> SUBSET Int]` or
+/// `Seq(Nat)`, leaves its type to Init and Next, which widen it from the values they store,
+/// and is still checked as written: an integer outside Nat stored into `kept` violates it, as
+/// in TLC. Each verdict and count is TLC's (specs/regress/manifest.json), on the Cranelift JIT
+/// and on the rustc runner
+#[test]
+fn infinite_typeok_sets_leave_the_type_to_init_and_next() {
+    for name in ["TypeOkInfinite", "TypeOkInfiniteBad"] {
+        let (spec, cfg, result, want) = regress_verdict(name);
+        for backend in ["jit", "rustc"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            let tag = format!("{name} {backend}");
+            assert_tlc_verdict(&tag, &out, &v, &result, want);
+            if result.starts_with("safety failure") {
+                // TLC's trace: the initial state, then the step that stores -1
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{tag}: {v}");
+            }
+        }
+    }
+}
