@@ -2817,14 +2817,15 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         "{m}"
     );
 
-    // but not under a SYMMETRY, whose classes its pass does not reduce by
+    // under a SYMMETRY, a `[][A]_v` PROPERTY needs no pass on Metal, whose search checks it
+    // on the steps from the state each orbit keeps, as TLC and the CPU runner do
     let spec = dir.path().join("SymOwner.tla");
     std::fs::write(
         &spec,
         "---- MODULE SymOwner ----\nEXTENDS TLC\nCONSTANTS A, B\nVARIABLE owner\n\
          Init == owner \\in {A, B}\nNext == owner' \\in {A, B}\n\
          Spec == Init /\\ [][Next]_owner\nPerms == Permutations({A, B})\n\
-         Owned == [][owner' \\in {A, B}]_owner\n====\n",
+         Owned == [][owner' \\in {A, B}]_owner\nVisits == []<>(owner = A)\n====\n",
     )
     .expect("write SymOwner.tla");
     let cfg = dir.path().join("SymOwner.cfg");
@@ -2838,13 +2839,34 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         cfg.to_str().expect("utf-8 path"),
         &["--emit-msl", msl],
     );
-    let b = &v["blockers"][0];
-    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
-    assert_eq!(
-        (&b["kind"], &b["subject"]["name"]),
-        (&"liveness".into(), &"Owned".into()),
-        "{v}"
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
+    let lowered = &m["liveness"]["lowered"];
+    assert_eq!(lowered["checks"], serde_json::json!([]), "{m}");
+    assert_eq!(lowered["action"], serde_json::json!([["Owned", 0]]), "{m}");
+
+    // but a temporal check is the pass's, which does not reduce by the SYMMETRY's classes
+    let temporal = dir.path().join("SymOwnerVisits.cfg");
+    std::fs::write(
+        &temporal,
+        "CONSTANTS A = A B = B\nSPECIFICATION Spec\nSYMMETRY Perms\nPROPERTY Owned Visits\n",
+    )
+    .expect("write SymOwnerVisits.cfg");
+    let v = generate(
+        spec.to_str().expect("utf-8 path"),
+        temporal.to_str().expect("utf-8 path"),
+        &["--emit-msl", msl],
     );
+    let names: Vec<&Value> = v["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| &b["subject"]["name"])
+        .collect();
+    assert_eq!(names, [&Value::from("Owned"), &Value::from("Visits")], "{v}");
+    let b = &v["blockers"][1];
+    assert_eq!(b["kind"], "liveness", "{v}");
     assert!(
         b["reason"].as_str().expect("reason").contains("SYMMETRY"),
         "{v}"
@@ -2853,7 +2875,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         b["hint"].as_str().expect("hint").contains("drop SYMMETRY"),
         "{v}"
     );
-    // nor CUDA's
+    // CUDA's search checks no conjunct itself, and its pass does not reduce by the classes
     let v = generate(
         spec.to_str().expect("utf-8 path"),
         cfg.to_str().expect("utf-8 path"),

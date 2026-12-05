@@ -77,6 +77,14 @@ pub fn has_liveness_pass(dialect: Dialect) -> bool {
     matches!(dialect, Dialect::Msl | Dialect::Cuda)
 }
 
+/// Whether `dialect`'s safety search checks the PROPERTIES' initial-state and `[][A]_v`
+/// conjuncts itself, on the initial states and on every step Next generates, so that a model
+/// with no other temporal check needs no liveness pass: Metal's (msl/bfs.metal,
+/// `WS_STEP_PROPS`)
+pub fn checks_steps_in_search(dialect: Dialect) -> bool {
+    matches!(dialect, Dialect::Msl)
+}
+
 /// Lowers the generator's Rust model `src`, named `name` in reports, to `dialect`, or gives
 /// what keeps it off that backend. Metal and CUDA run the liveness pass, and atoms the dialect cannot
 /// write leave the safety lowering intact, saying why in [`Lowered::live_off`]. Metal's text
@@ -135,8 +143,16 @@ fn lower_module(mut module: ir::Module, name: &str, dialect: Dialect) -> Result<
         _ if !has_pass => unsupported(LiveOff::Backend),
         ir::Liveness::Unsupported(why) => unsupported(LiveOff::Atoms(why.clone())),
         // the CPU pass counts a SYMMETRY model by orbits and checks its temporal PROPERTIES
-        // over every state, which the GPU passes do not do
-        ir::Liveness::Lowered(_) if module.meta.symmetry => unsupported(LiveOff::Symmetry),
+        // over every state, which the GPU passes do not do. It checks the initial-state and
+        // `[][A]_v` conjuncts in the search by orbits, on the state each orbit keeps and the
+        // steps from it, as TLC does, and so does a search that checks them itself: a model
+        // with no other temporal check needs no pass there
+        ir::Liveness::Lowered(l) if module.meta.symmetry => match l.meta() {
+            Ok(m) if m.steps_only() && checks_steps_in_search(dialect) => {
+                (None, Some(meta::Liveness::Lowered(m)))
+            }
+            _ => unsupported(LiveOff::Symmetry),
+        },
         // the tables serialize as the host reads them
         ir::Liveness::Lowered(l) => match l.meta() {
             Ok(l) => (None, Some(meta::Liveness::Lowered(l))),
