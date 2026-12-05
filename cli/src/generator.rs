@@ -52,6 +52,26 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// `--max-code-mb`: the generated-code limit; `WARPSPEC_MAX_CODE_MB`, then the
+    /// generator's default, when unset
+    pub max_code_mb: Option<u32>,
+}
+
+/// The environment variable the generator reads for its code limit when `--max-code-mb` is
+/// not given
+pub const MAX_CODE_ENV: &str = "WARPSPEC_MAX_CODE_MB";
+
+impl GenFlags {
+    /// The code limit a generation runs with: the flag, else a well-formed
+    /// `WARPSPEC_MAX_CODE_MB` (the generator itself refuses a malformed one), else none
+    pub fn code_limit_mb(&self) -> Option<u32> {
+        self.max_code_mb.or_else(|| {
+            std::env::var(MAX_CODE_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|mb| (1..=4096).contains(mb))
+        })
+    }
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -613,6 +633,9 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    if let Some(mb) = flags.code_limit_mb() {
+        cmd.arg("--max-code-mb").arg(mb.to_string());
+    }
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -1024,8 +1047,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {}",
-            flags.ints, flags.seq_words, flags.seq_cap_room, flags.skip_liveness, flags.all_init
+            "{:?} {:?} {} {} {} {:?}",
+            flags.ints,
+            flags.seq_words,
+            flags.seq_cap_room,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.code_limit_mb()
         )
         .as_bytes(),
     );

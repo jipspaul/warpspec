@@ -74,6 +74,7 @@ Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, an
 | `--no-trace`, `--trace-limit N` | Skip counterexample reconstruction, or cap the states its search keeps |
 | `--lib DIR`, `--int-bits N` | Extra module directory (repeatable), or the bits for an integer no bound covers (1 to 32) |
 | `--seq-words N`, `--seq-cap-room` | The 64-bit words an unbounded sequence may fill (1 to 16), or room for one element past a CONSTRAINT's `Len(s) <= k` cap, so a successor the CONSTRAINT prunes keeps the element TLC still reads on it |
+| `--max-code-mb MB` | The most generated code, in MB (1 to 4096), before the generator refuses the model or holds a wide set as handles rather than unrolling it; `WARPSPEC_MAX_CODE_MB` when not given, else 16. Larger code takes longer to compile, above all with `--cpu-backend rustc` |
 | `--no-auto-widen` | Stop on an encoding overflow instead of checking again with a wider `--int-bits`, `--seq-words` or `--seq-cap-room`; `--checkpoint` and `--recover` never widen |
 | `--tlc-ints` | TLC's 32-bit integers: an integer no bound covers is encoded out to TLC's range, an overflow, `0^0` or a negative exponent is reported as TLC reports it (`Overflow when computing 2147483647+1`) with TLC's exit code, and a numeral past TLC's range is TLC's error; `warpspec tlc` always does this |
 | `--install-nvrtc` | Download NVRTC without asking when an NVIDIA check needs it |

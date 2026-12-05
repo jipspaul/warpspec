@@ -307,6 +307,11 @@ struct GeneratorFlags {
     /// them on the GPU)
     #[arg(long)]
     skip_liveness: bool,
+    /// The most MB of generated code before the generator refuses the model (and before it
+    /// holds a wide set as handles rather than unrolling it): 1 to 4096 [default:
+    /// $WARPSPEC_MAX_CODE_MB, else 16]. Larger code takes longer to compile
+    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u32).range(1..=4096))]
+    max_code_mb: Option<u32>,
 }
 
 impl GeneratorFlags {
@@ -675,6 +680,7 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                max_code_mb: args.generator.max_code_mb,
             };
             match check::gen_only(
                 &args.spec,
@@ -972,6 +978,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            max_code_mb: args.generator.max_code_mb,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1016,6 +1023,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                max_code_mb: args.generator.max_code_mb,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

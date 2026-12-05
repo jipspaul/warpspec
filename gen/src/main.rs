@@ -97,6 +97,11 @@ struct Args {
     /// check (`warpspec conform`) can match any state Init allows
     #[arg(long)]
     all_init: bool,
+    /// The most MB of generated code before the model is refused (and before a wide set is
+    /// held as handles rather than unrolled): 1 to 4096. When not given, WARPSPEC_MAX_CODE_MB,
+    /// else 16. Larger code takes longer to compile, above all with rustc
+    #[arg(long, value_name = "MB", value_parser = clap::value_parser!(u32).range(1..=4096))]
+    max_code_mb: Option<u32>,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -4363,9 +4368,37 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
     Ok(out)
 }
 
-/// The size past which rustc takes many minutes or more; the usual cause is a set operation
-/// over a runtime set that the prototype unrolls instead of lowering to a loop
-const MAX_BYTES: usize = 16 << 20;
+/// The default size past which rustc takes many minutes or more; the usual cause is a set
+/// operation over a runtime set that the prototype unrolls instead of lowering to a loop
+const DEFAULT_MAX_CODE_MB: usize = 16;
+
+/// The environment variable that raises or lowers the generated-code limit when
+/// `--max-code-mb` is not given
+const MAX_CODE_ENV: &str = "WARPSPEC_MAX_CODE_MB";
+
+/// The generated-code limit in bytes, set once from `--max-code-mb` or `WARPSPEC_MAX_CODE_MB`
+static MAX_BYTES_SET: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(DEFAULT_MAX_CODE_MB << 20);
+
+/// The size past which the generated code is refused, or a wide set is held as handles
+fn max_bytes() -> usize {
+    MAX_BYTES_SET.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The limit in MB from the flag, else the environment, else the default; an unparsable or
+/// zero environment value is an error rather than silently the default
+fn resolve_max_code_mb(flag: Option<u32>) -> Result<usize> {
+    if let Some(mb) = flag {
+        return Ok(mb as usize);
+    }
+    match std::env::var(MAX_CODE_ENV) {
+        Ok(v) => match v.trim().parse::<u32>() {
+            Ok(mb) if (1..=4096).contains(&mb) => Ok(mb as usize),
+            _ => bail!("{MAX_CODE_ENV}={v:?}: expected a whole number of MB from 1 to 4096"),
+        },
+        Err(_) => Ok(DEFAULT_MAX_CODE_MB),
+    }
+}
 
 /// Generates the model and its code with leaves of many records and untyped model values,
 /// such as a variable that starts at `NULL` and later holds records, typed as variant
@@ -4393,7 +4426,7 @@ fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
 /// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
 /// where no packed type holds its values: a set over a universe too wide for a bitset, a set
 /// Next stores values with no small listing into, or sets whose unrolled code passes
-/// `MAX_BYTES`. Each such variable is found by one failed or flagged generation and typed
+/// `max_bytes()`. Each such variable is found by one failed or flagged generation and typed
 /// again, so a model with none generates exactly as before
 fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
     /// The most variables typed as interned handles one after another
@@ -4418,7 +4451,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
         let err = match res {
             Ok(out) if !grew => {
                 let src = emit::file(&out.0, &out.1);
-                if src.len() <= MAX_BYTES {
+                if src.len() <= max_bytes() {
                     return Ok((out.0, out.1, src));
                 }
                 // the code unrolls a set operation per element of a wide set: held as a
@@ -4432,10 +4465,10 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     .max_by_key(|(_, l)| l.set_bits());
                 if let Some((v, l)) = widest {
                     let why = format!(
-                        "its sets range over {} values, and the generated code unrolled per value is {} MB, over the {} MB limit",
+                        "its sets range over {} values, and the generated code unrolled per value is {:.1} MB, over the {} MB limit",
                         l.set_bits(),
-                        src.len() >> 20,
-                        MAX_BYTES >> 20
+                        src.len() as f64 / (1u64 << 20) as f64,
+                        max_bytes() >> 20
                     );
                     args.dyn_vars.insert(v.clone(), why);
                     continue;
@@ -4446,10 +4479,10 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 }
                 for v in sparse {
                     let why = format!(
-                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over the {} MB limit",
+                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {:.1} MB, over the {} MB limit",
                         ty::MAX_SET_BITS,
-                        src.len() >> 20,
-                        MAX_BYTES >> 20
+                        src.len() as f64 / (1u64 << 20) as f64,
+                        max_bytes() >> 20
                     );
                     args.dyn_vars.insert(v, why);
                 }
@@ -4921,6 +4954,10 @@ fn dispatch() -> Result<()> {
     if args.tlc_ints {
         args.int_bits = Some(32);
     }
+    MAX_BYTES_SET.store(
+        resolve_max_code_mb(args.max_code_mb)? << 20,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if let Some(input) = &args.explain_error {
         distinct_outputs(
             &[
@@ -5059,7 +5096,7 @@ fn run(args: &Args) -> Result<()> {
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
-    if src.len() > MAX_BYTES {
+    if src.len() > max_bytes() {
         // the liveness atoms restage the actions, so a model may fit without them
         let hint = if model.live.on() {
             " (--skip-liveness checks safety only)"
@@ -5067,9 +5104,9 @@ fn run(args: &Args) -> Result<()> {
             ""
         };
         bail!(
-            "generated code is {} MB, over the {} MB limit: runtime set operations unroll per element{hint}",
-            src.len() >> 20,
-            MAX_BYTES >> 20
+            "generated code is {:.1} MB, over the {} MB limit: runtime set operations unroll per element{hint}; --max-code-mb or WARPSPEC_MAX_CODE_MB raises the limit",
+            src.len() as f64 / (1u64 << 20) as f64,
+            max_bytes() >> 20
         );
     }
     std::fs::write(&args.out, &src)?;

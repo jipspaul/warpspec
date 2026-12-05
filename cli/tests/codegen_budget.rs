@@ -5,7 +5,7 @@
 mod harness;
 
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
 use harness::{counts, generator, json, repo, run};
@@ -131,4 +131,71 @@ fn snapshot_fold_generates_within_budget_and_matches_tlc() {
     let v = json(&out);
     assert_eq!(v["result"], "violation", "{v}");
     assert_eq!(v["violation"]["property"], "Terminates", "{v}");
+}
+
+/// The generated-code limit is `--max-code-mb`, else `WARPSPEC_MAX_CODE_MB`, else 16 MB: the
+/// 1.4 MB LamportMutex N=4 model generates under the default and under 2, is refused past 1
+/// with a message naming both ways to raise the limit, and a malformed variable is an error
+/// rather than silently the default. `warpspec check` passes the flag to the generator
+#[test]
+fn the_code_limit_follows_the_flag_then_the_environment() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = "specs/lamport_mutex/MCLamportMutex.tla";
+    let cfg = "specs/lamport_mutex/MC_n4_c3.cfg";
+    let generate = |flag: Option<&str>, env: Option<&str>| -> Output {
+        let mut cmd = Command::new(generator());
+        if let Some(mb) = flag {
+            cmd.arg("--max-code-mb").arg(mb);
+        }
+        cmd.arg(repo().join(spec))
+            .arg(repo().join(cfg))
+            .arg(dir.path().join("model.rs"));
+        match env {
+            Some(v) => cmd.env("WARPSPEC_MAX_CODE_MB", v),
+            None => cmd.env_remove("WARPSPEC_MAX_CODE_MB"),
+        };
+        cmd.output().expect("run tla-gpu-gen")
+    };
+    let stderr = |o: &Output| String::from_utf8_lossy(&o.stderr).into_owned();
+    for (flag, env, fits) in [
+        (None, None, true),
+        (Some("2"), None, true),
+        (Some("1"), None, false),
+        (None, Some("1"), false),
+        (None, Some("2"), true),
+        // the flag wins over the variable
+        (Some("2"), Some("1"), true),
+    ] {
+        let out = generate(flag, env);
+        let e = stderr(&out);
+        assert_eq!(
+            out.status.success(),
+            fits,
+            "--max-code-mb {flag:?}, WARPSPEC_MAX_CODE_MB {env:?}: {e}"
+        );
+        if !fits {
+            assert!(
+                e.contains("over the 1 MB limit")
+                    && e.contains("--max-code-mb or WARPSPEC_MAX_CODE_MB raises the limit"),
+                "{e}"
+            );
+        }
+    }
+    let out = generate(None, Some("lots"));
+    assert!(!out.status.success(), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("WARPSPEC_MAX_CODE_MB=\"lots\""),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = run(&["check", spec, cfg, "--cpu", "--json", "--max-code-mb", "1"]);
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("over the 1 MB limit")),
+        "{v}"
+    );
 }
