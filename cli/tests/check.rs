@@ -3589,6 +3589,33 @@ State 6: <Send>
         );
     }
 
+    /// LiveCounterInit's StartsHigh has a temporal check, so the Metal liveness pass checks
+    /// it: the initial state that fails its state predicate is TLC's one-state trace, as on
+    /// the CPU
+    #[test]
+    fn an_initial_predicate_the_liveness_pass_fails_has_its_trace() {
+        let args = [
+            "check",
+            "specs/regress/LiveCounter.tla",
+            "specs/regress/LiveCounterInit.cfg",
+            "--json",
+        ];
+        let gpu = run(&[&args[..], &["--gpu"]].concat());
+        assert_eq!(gpu.status.code(), Some(13), "{}", stdout(&gpu));
+        let cpu = run(&[&args[..], &["--cpu"]].concat());
+        let (g, c) = (json(&gpu), json(&cpu));
+        assert_eq!(g["backend"], "metal", "{g}");
+        assert_eq!(
+            g["violation"],
+            serde_json::json!({"kind": "initial", "property": "StartsHigh"}),
+            "{g}"
+        );
+        assert_eq!(g["violation"], c["violation"], "{g}");
+        assert_eq!(counts(&g), counts(&c), "{g}");
+        assert_eq!(super::action_trace(&g), ["Initial predicate"], "{g}");
+        assert_eq!(g["trace"], c["trace"], "{g}");
+    }
+
     /// A fixed --slots sizes the liveness recording's table too, though the safety search left
     /// it over half full
     #[test]

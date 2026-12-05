@@ -1397,8 +1397,8 @@ pub fn stage(
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
     }
-    // the search that checks its PROPERTIES itself names the initial state that fails one;
-    // the liveness pass does not
+    // the search that checks its PROPERTIES itself and the liveness pass both name the
+    // initial state that fails one
     if let Verdict::PropertyViolated { kind, property, .. } = &verdict
         && kind == "initial"
         && let [state] = &ran.behavior[..]

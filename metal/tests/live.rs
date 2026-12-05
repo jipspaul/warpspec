@@ -95,3 +95,29 @@ fn strong_fairness_prunes_the_cycle_weak_fairness_keeps() {
     assert_eq!(strong.verdict, Verdict::Holds);
     assert_eq!(strong.totals.distinct, weak.totals.distinct);
 }
+
+/// LiveCounter's StartsHigh is a state predicate and a temporal check: the pass checks the
+/// predicate on Init's states before any level, and names the state that fails it, which the
+/// CLI prints as TLC's one-state trace
+#[test]
+fn a_failed_initial_predicate_names_its_state() {
+    let model = lowered("live_counter_init");
+    let pre = bfs::run(&model, &Options::fixed(18, 1 << 16)).expect("the safety search");
+    let opts = live::Options {
+        slots_log2: pre.slots_log2,
+        states: pre.totals.distinct,
+        edges: pre.totals.gen_in - model.init_states() as u64,
+        group: 256,
+    };
+    let out = live::run(&model, &opts).expect("the pass");
+    let w = model.meta.words;
+    assert_eq!(
+        out.verdict,
+        Verdict::PropertyViolated {
+            kind: live::PropertyKind::Initial,
+            property: "StartsHigh".into(),
+            behavior: vec![model.meta.init[..w].to_vec()],
+        }
+    );
+    assert_eq!((out.totals.distinct, out.totals.depth), (1, 0));
+}

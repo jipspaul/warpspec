@@ -146,7 +146,8 @@ pub enum Verdict {
     ActionError(String),
     /// A property conjunct failed outside a liveness check. For a `[][A]_v` conjunct,
     /// `behavior` holds a shortest behavior's states, each `words` words, from an initial
-    /// state through the step that violates it; it is empty for an initial-state conjunct
+    /// state through the step that violates it; for an initial-state conjunct, the initial
+    /// state that fails it
     PropertyViolated {
         kind: PropertyKind,
         property: String,
@@ -956,10 +957,11 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         let g = run.graph_states();
         for s in 0..run.n_init {
             if let Some((name, _)) = live.init.iter().find(|(_, a)| !g.state_bit(s, *a)) {
+                // the failing state is the trace, as TLC prints it
                 return Ok(Some(Verdict::PropertyViolated {
                     kind: PropertyKind::Initial,
                     property: name.clone(),
-                    behavior: Vec::new(),
+                    behavior: vec![run.state_words(s).to_vec()],
                 }));
             }
         }
