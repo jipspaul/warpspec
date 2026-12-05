@@ -1,0 +1,45 @@
+TLC2 Version 2026.12.03.193208 (rev: 5073dc5)
+Running breadth-first search Model-Checking with fp 121 and seed -3304872785385268223 with 1 worker on 18 cores with 10923MB heap and 64MB offheap memory [pid: 6718] (Mac OS X 27.2.1 aarch64, Oracle Corporation 26.0.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/NullRecordStoreInv.tla
+Parsing file /tmp/tlc-6948419518851983335/Naturals.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-6948419518851983335/_TLCTrace.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-6948419518851983335/TLC.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-6948419518851983335/TLCExt.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-6948419518851983335/Sequences.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-6948419518851983335/FiniteSets.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-6948419518851983335/Integers.tla (jar:file:<tools>/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module NullRecordStoreInv
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module NullRecordStoreInv
+Starting... (2026-12-05 16:50:56)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-05 16:50:56.
+Error: Invariant Bad is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ out = <<[id |-> 0], [id |-> 0]>>
+/\ n = 0
+/\ item = [id |-> 0]
+
+State 2: <Make line 11, col 9 to line 14, col 24 of module NullRecordStoreInv>
+/\ out = <<[id |-> 0], [id |-> 0]>>
+/\ n = 1
+/\ item = [id |-> 1, ok |-> FALSE]
+
+State 3: <Put(1) line 15, col 11 to line 18, col 24 of module NullRecordStoreInv>
+/\ out = <<[id |-> 1, ok |-> FALSE], [id |-> 0]>>
+/\ n = 1
+/\ item = [id |-> 0]
+
+4 states generated, 4 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (2026-12-05 16:50:56)
+Trace exploration spec path: specs/regress/NullRecordStoreInv_TTrace_1796485856.tla

@@ -1428,6 +1428,35 @@ fn generator_parity_fixtures_match_tlc() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// A record variable whose values have two shapes, such as `[id |-> 0]` and `[id, ok]`, is
+/// an enum of records; stored into a slot Init typed as a record of one shape, it widens that
+/// slot's type rather than stopping generation ("expected an aggregate"), and its fields read
+/// back as TLC reads them. Each verdict and count is TLC's (specs/regress/manifest.json), on
+/// the Cranelift JIT and on the rustc runner
+#[test]
+fn enum_records_stored_into_a_record_slot_match_tlc() {
+    for name in [
+        "NullRecordStore",
+        "NullRecordStoreInv",
+        "NullRecordStoreBad",
+    ] {
+        let (spec, cfg, result, want) = regress_verdict(name);
+        for backend in ["jit", "rustc"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_tlc_verdict(&format!("{name} {backend}"), &out, &v, &result, want);
+        }
+    }
+}
+
 /// An invariant whose evaluation fails on an initial state is TLC's error computing the
 /// initial states, exit 75, which the runner tells without a trace: under --no-trace, and
 /// under a --trace-limit too small to hold the initial states

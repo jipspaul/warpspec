@@ -7694,8 +7694,20 @@ impl<'a> Gen<'a> {
                     Ty::Fun(kv) => kv.clone(),
                     _ => unreachable!(),
                 };
-                let Some(g) = graph(v) else {
-                    return Err(format!("expected an aggregate for {t:?}, got {v:?}"));
+                let g = match (graph(v), v) {
+                    (Some(g), _) => g,
+                    (None, V::E(u, c)) => {
+                        let keys: Vec<CV> = kv.iter().map(|(k, _)| k.clone()).collect();
+                        let path = match t {
+                            Ty::Rec(fs) => Ty::rec_path(fs),
+                            _ => None,
+                        };
+                        match self.enum_graph(cx, u, c, &keys, path)? {
+                            Some(g) => g,
+                            None => return Ok("0u64".into()),
+                        }
+                    }
+                    (None, _) => return Err(format!("expected an aggregate for {t:?}, got {v:?}")),
                 };
                 if g.len() != kv.len() || g.iter().zip(&kv).any(|((a, _), (b, _))| a != b) {
                     if let Ty::Rec(fs) = t {
@@ -8044,6 +8056,56 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// The graph of `v`, a runtime enum of records, tuples or functions (`E(u, c)`), stored
+    /// where the layout or type holds the fixed keys `keys`: each key's value selected by the
+    /// member `c` names. A member of other keys, such as a record of other fields Next stores
+    /// where Init only gave one shape, is filed to widen the record inferred at `path`, so the
+    /// next round types it with that member, and storing it stops the run as an overflow
+    /// until then. None when no member has these keys, so storing any stops the run so
+    fn enum_graph(
+        &self,
+        cx: &mut Cx,
+        u: &Univ,
+        c: &str,
+        keys: &[CV],
+        path: Option<String>,
+    ) -> R<Option<Vec<(CV, V)>>> {
+        let mut fit = Vec::new();
+        for (i, x) in u.list.iter().enumerate() {
+            match x.graph() {
+                Some(g)
+                    if g.len() == keys.len() && g.iter().zip(keys).all(|((a, _), b)| a == b) =>
+                {
+                    fit.push((i, g));
+                }
+                _ => {
+                    self.widen_rec_shape(path.clone(), &V::C(x.clone()));
+                    let k = overflow(Why::Value, "function", "its fixed domain");
+                    self.check(cx, format!("{c} != {i}"), k);
+                }
+            }
+        }
+        if fit.is_empty() {
+            return Ok(None);
+        }
+        let mut out = Vec::with_capacity(keys.len());
+        for (j, k) in keys.iter().enumerate() {
+            let mut acc: Option<V> = None;
+            for (i, g) in fit.iter().rev() {
+                let x = V::C(g[j].1.clone());
+                acc = Some(match acc {
+                    None => x,
+                    Some(rest) => {
+                        let hit = V::B(self.t(cx, "bool", format!("{c} == {i}")));
+                        self.select(cx, &hit, x, rest)?
+                    }
+                });
+            }
+            out.push((k.clone(), acc.expect("fit is not empty")));
+        }
+        Ok(Some(out))
+    }
+
     fn is_read(&self, code: &str, id: usize) -> bool {
         self.reads.borrow().get(code) == Some(&("s", id))
     }
@@ -8140,11 +8202,25 @@ impl<'a> Gen<'a> {
                 } else {
                     v
                 };
-                let Some(g) = graph(v) else {
-                    if let (Lay::Fun(kv), V::Seq(..)) = (lay, v) {
-                        widen_to_seq(kv);
+                let g = match (graph(v), v) {
+                    (Some(g), _) => g,
+                    (None, V::E(u, c)) => {
+                        let keys: Vec<CV> = kl.iter().map(|(k, _)| k.clone()).collect();
+                        let path = match lay {
+                            Lay::Rec(fs) => lay_rec_path(fs),
+                            _ => None,
+                        };
+                        match self.enum_graph(cx, u, c, &keys, path)? {
+                            Some(g) => g,
+                            None => return Ok(()),
+                        }
                     }
-                    return Err(format!("expected an aggregate, got {v:?}"));
+                    (None, _) => {
+                        if let (Lay::Fun(kv), V::Seq(..)) = (lay, v) {
+                            widen_to_seq(kv);
+                        }
+                        return Err(format!("expected an aggregate, got {v:?}"));
+                    }
                 };
                 if g.len() != kl.len() || g.iter().zip(&kl).any(|((a, _), (b, _))| a != b) {
                     if let Lay::Rec(fs) = lay {

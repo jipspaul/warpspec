@@ -5024,6 +5024,34 @@
       ]
     },
     {
+      "path": "specs/regress/NullRecordStore.tla",
+      "models": [
+        {
+          "path": "specs/regress/NullRecordStore.cfg",
+          "result": "success",
+          "distinctStates": 8,
+          "totalStates": 13,
+          "stateDepth": 6
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/NullRecordStoreInv.tla",
+      "models": [
+        {
+          "path": "specs/regress/NullRecordStoreInv.cfg",
+          "result": "success",
+          "distinctStates": 98,
+          "totalStates": 267,
+          "stateDepth": 8
+        },
+        {
+          "path": "specs/regress/NullRecordStoreBad.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
+    },
+    {
       "path": "specs/regress/EmptySelect.tla",
       "models": [
         {

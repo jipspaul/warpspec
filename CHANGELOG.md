@@ -51,6 +51,7 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- A record variable holding records of different fields, such as `[id |-> 0]` and `[id |-> 1, ok |-> TRUE]`, stored where Init gave records of one shape, generates instead of stopping with "expected an aggregate".
 
 ## [0.2.1] - 2026-12-03
 
