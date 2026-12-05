@@ -40,6 +40,7 @@
 - The generator handles more specs: variables that start as a model value and later hold records, per-key `TypeOK` bounds, Init values of differing shapes, and more.
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
+- A fairness conjunct under a constant antecedent in `SPECIFICATION`, such as `~Legacy => \A c \in C : WF_vars(A(c))`, applies where the antecedent holds, instead of stopping generation with "temporal operator inside an action".
 
 ### Fixes
 

@@ -5608,6 +5608,22 @@
       ]
     },
     {
+      "path": "specs/regress/SpecImpliesFair.tla",
+      "models": [
+        {
+          "path": "specs/regress/SpecImpliesFair.cfg",
+          "result": "success",
+          "distinctStates": 12,
+          "totalStates": 25,
+          "stateDepth": 5
+        },
+        {
+          "path": "specs/regress/SpecImpliesFairOff.cfg",
+          "result": "liveness failure: Reaches"
+        }
+      ]
+    },
+    {
       "path": "specs/regress/InitPrunedInvError.tla",
       "models": [
         {

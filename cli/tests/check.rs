@@ -5786,6 +5786,31 @@ fn interned_loops_follow_tlc() {
     }
 }
 
+/// A SPECIFICATION whose fairness sits under a constant antecedent, `~On => WF_v(Step)`, in
+/// a named conjunction beside a quantified `\A k \in K : WF_v(A(k))`, takes the fairness where
+/// the antecedent holds and none where it does not, instead of conjoining the temporal formula
+/// into Init. Each verdict and count is TLC's (specs/regress/manifest.json), on the Cranelift
+/// JIT and on the rustc runner
+#[test]
+fn fairness_under_a_constant_implication_matches_tlc() {
+    for name in ["SpecImpliesFair", "SpecImpliesFairOff"] {
+        let (spec, cfg, result, want) = regress_verdict(name);
+        for backend in ["jit", "rustc"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_tlc_verdict(&format!("{name} {backend}"), &out, &v, &result, want);
+        }
+    }
+}
+
 /// `warpspec check` where `cargo` and `rustc` name nothing, so a check that reached for either
 /// fails rather than finding the toolchain on PATH
 fn run_without_toolchain(args: &[&str]) -> Output {

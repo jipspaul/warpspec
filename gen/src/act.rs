@@ -1379,6 +1379,19 @@ impl<'a> Gen<'a> {
                 Ast::Temporal(op, _) => Err(format!(
                     "unsupported temporal operator {op} in SPECIFICATION"
                 )),
+                // `P => F` with P constant, such as a cfg flag that turns a fairness conjunct
+                // on: F where P holds and nothing where it does not, as TLC evaluates P once,
+                // before the behaviors
+                Ast::Bin("=>", p, q) if has_temporal(g, q) => {
+                    match g.ev(&mut Cx::default(), &None, p) {
+                        Ok(V::C(CV::Bool(true))) => walk(g, q, inits, next, fair),
+                        Ok(V::C(CV::Bool(false))) => Ok(()),
+                        _ => Err(
+                            "unsupported implication in SPECIFICATION: its antecedent is not a constant Boolean, and its consequent is temporal"
+                                .into(),
+                        ),
+                    }
+                }
                 // a named conjunction of Init, [][Next]_v and fairness, such as Spec == Init /\\ Live
                 Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)) => {
                     walk(g, &g.spec_def(n).unwrap().body, inits, next, fair)
@@ -1396,6 +1409,9 @@ impl<'a> Gen<'a> {
             match a {
                 Ast::Temporal(..) => true,
                 Ast::And(xs) => xs.iter().any(|x| has_temporal(g, x)),
+                // `\A k \in K : WF_v(A(k))`, and `P => F` as `walk` reads it
+                Ast::Quant(_, _, body) => has_temporal(g, body),
+                Ast::Bin("=>", _, q) => has_temporal(g, q),
                 Ast::Ident(n) => g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)),
                 _ => false,
             }
