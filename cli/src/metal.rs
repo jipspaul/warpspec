@@ -20,14 +20,17 @@
 //!
 //! A model whose PROPERTIES need the liveness pass runs the plain search first, which sizes
 //! the liveness pass's recording (`warpspec_metal::live`); a lasso it finds is rendered on the
-//! GPU too, each step's action found by the trace kernels
+//! GPU too, each step's action found by the trace kernels. A model whose only temporal checks
+//! are initial-state and `[][A]_v` conjuncts needs no pass: the plain search checks them
+//! (`Model::step_props`), with or without a SYMMETRY, and the trace kernels find the first
+//! failing step in the CPU runner's order
 
 use std::path::Path;
 
 use serde_json::json;
 use warpspec_metal::bfs::{
-    self, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_TABLE_FULL,
-    MAX_FRONTIER, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Options,
+    self, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_PROPERTY,
+    ERR_TABLE_FULL, INIT_ERR, MAX_FRONTIER, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Options, PropFail,
 };
 use warpspec_metal::compact::{self, Full, Limit, MAX_CANDS, SpillOptions};
 use warpspec_metal::live;
@@ -139,6 +142,8 @@ pub struct Ran {
     /// The states of the liveness pass's behavior through a step that violates a `[][A]_v`
     /// property, when one did
     pub behavior: Vec<Vec<u64>>,
+    /// Why such a violation has no behavior, when the search that found it gave none
+    pub behavior_note: Option<String>,
 }
 
 impl Ran {
@@ -154,6 +159,7 @@ impl Ran {
             notes: Vec::new(),
             lasso: None,
             behavior: Vec::new(),
+            behavior_note: None,
         }
     }
 }
@@ -182,20 +188,25 @@ fn frontier_too_large(f: u64) -> Option<Blocker> {
 /// flags give them. Without `--slots` the table starts small and grows in place as far as
 /// Metal's working set allows; without `--frontier` a frontier that fills restarts the
 /// search with fourfold buffers. A model with lowered liveness checks then runs the liveness
-/// pass, sized by that search
+/// pass, sized by that search, unless they are all initial-state and `[][A]_v` conjuncts,
+/// which the search checks; a failing step is traced within `trace_limit` states, None for
+/// `--no-trace`
 pub fn run(
     model: &Model,
     slots: Option<u64>,
     frontier: Option<u64>,
     levels: bool,
     compile_only: bool,
+    trace_limit: Option<u64>,
 ) -> Result<Searched, Stop> {
     let gpu = MetalGpu::new().map_err(|e| Stop::new(StopKind::GpuUnavailable, format!("{e:#}")))?;
     let mut ran = Ran::new();
+    // a model whose search checks its PROPERTIES itself runs no liveness pass
+    let pass = model.live_meta().is_some() && model.step_props().is_none();
     if compile_only {
-        let src = match model.live_meta() {
-            Some(_) => model.live_source(),
-            None => model.source(),
+        let src = match pass {
+            true => model.live_source(),
+            false => model.source(),
         };
         let lib = gpu
             .compile(&src)
@@ -207,7 +218,7 @@ pub fn run(
     let init = model.init_states() as u64;
     // a frontier smaller than Init stops the safety search before it starts, so it sizes no
     // liveness pass, and the CPU may find a failure TLC reports before Init's capacity error
-    if model.live_meta().is_some()
+    if pass
         && let Some(f) = frontier
         && init > f
     {
@@ -225,21 +236,39 @@ pub fn run(
     let Some((out, cap)) = safety(&gpu, model, slots, frontier, levels, &mut ran)? else {
         return Ok(Searched::Ran(ran));
     };
-    if model.live_meta().is_some() {
+    if pass {
         return live(model, &out, slots, frontier, ran);
     }
     if let Some(stop) = out.stop {
+        // a PROPERTY conjunct's failure ranks after every other stop of its level, as the CPU
+        // runner's pass ranks it, so only a stop with nothing else is the conjunct's
+        if stop.err & !ERR_PROPERTY == 0
+            && let Some(fail) = &out.props
+        {
+            return props(model, &out, cap, fail, trace_limit, ran);
+        }
+        let stop = warpspec_metal::Stop {
+            err: stop.err & !ERR_PROPERTY,
+            inv: stop.inv,
+        };
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
         ran.stop = Some(stop);
         return Ok(Searched::Ran(ran));
     }
 
+    ran.success = true;
+    ran.stdout = summary(model, &out, cap).to_string();
+    Ok(Searched::Ran(ran))
+}
+
+/// The runner's JSON summary of the plain search `out`, with frontiers of `cap` states
+fn summary(model: &Model, out: &bfs::Outcome, cap: u64) -> serde_json::Value {
     let t = out.totals;
     let secs = out.seconds.max(1e-9);
-    let summary = json!({
+    json!({
         "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": init, "distinct": t.distinct,
-        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
+        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(),
+        "distinct": t.distinct, "generated_all": t.gen_all, "generated_in_model": t.gen_in,
         "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": {
@@ -248,10 +277,128 @@ pub fn run(
             "compile_s": out.compile_s, "setup_s": out.setup_s, "gpu_s": out.gpu_s,
             "levels": out.per_level,
         },
-    });
-    ran.success = true;
-    ran.stdout = summary.to_string();
-    Ok(Searched::Ran(ran))
+    })
+}
+
+/// The verdict of the plain search `out` of a model with `Model::step_props`, stopped on the
+/// PROPERTIES' conjuncts as `fail` says and on nothing else, decided as the CPU runner's pass
+/// decides it (host/src/liveness.rs): on Init's states an atom's evaluation error first, then
+/// the first state in Init's order that fails a conjunct, and it the first conjunct in order;
+/// on a level's steps the first step in the order a one-worker search generates them, which
+/// the trace kernels find again, the search ranking none within a level. Its behavior goes to
+/// `ran.behavior` for the trace, found within `trace_limit` states, None for `--no-trace`
+fn props(
+    model: &Model,
+    out: &bfs::Outcome,
+    cap: u64,
+    fail: &PropFail,
+    trace_limit: Option<u64>,
+    mut ran: Ran,
+) -> Result<Searched, Stop> {
+    let live = model.step_props().expect("a model whose search checks its PROPERTIES");
+    let mut summary = summary(model, out, cap);
+    let to_cpu = |why: String| {
+        Ok(Searched::Cpu(Blocker::new(
+            Kind::Liveness,
+            format!("the Metal search cannot tell which PROPERTY TLC reports first: {why}"),
+            "rerun with --skip-liveness to check safety only on the GPU",
+        )))
+    };
+    match fail {
+        PropFail::Init(keys) => {
+            if let Some(&key) = keys.iter().find(|&&k| k & INIT_ERR != 0) {
+                let code = key & !INIT_ERR;
+                // only initial-state conjuncts read the atoms of a model with no other
+                // temporal check, so their error is TLC's while it computes the initial states
+                if !live.init.iter().any(|&(_, a)| a + 1 == code) {
+                    return to_cpu(format!(
+                        "an initial state fails evaluating liveness atom {}, which no initial-state conjunct reads",
+                        live.atom_name(0, code)
+                    ));
+                }
+                ran.stderr = format!(
+                    "Error: checker error: error evaluating liveness atom {}{}",
+                    live.atom_name(0, code),
+                    tla_gpu_host::generated::INIT_SUFFIX
+                );
+                return Ok(Searched::Ran(ran));
+            }
+            let Some(i) = keys.iter().position(|&k| k != 0) else {
+                return to_cpu("no initial state's key names the conjunct that failed".into());
+            };
+            let Some((property, _)) = live.init.get(keys[i] as usize - 1) else {
+                return to_cpu(format!("initial state key {} names no conjunct", keys[i]));
+            };
+            summary["status"] = json!("property_violated");
+            summary["kind"] = json!("initial");
+            summary["property"] = json!(property);
+            ran.stdout = summary.to_string();
+            // the failing state is the trace, as TLC prints it
+            let w = model.meta.words;
+            ran.behavior = vec![model.meta.init[i * w..(i + 1) * w].to_vec()];
+            Ok(Searched::Ran(ran))
+        }
+        &PropFail::Step { lo, hi } => {
+            let mut key = lo;
+            // the GPU keeps no order within a level, so where its steps fail more than one way
+            // the trace search names the first, even with --no-trace
+            if trace_limit.is_some() || lo != hi {
+                let limit = trace_limit.unwrap_or(DEFAULT_LIMIT);
+                let found = Tracer::new(model)
+                    .map_err(|e| format!("the GPU trace kernels failed ({e:#})"))
+                    .and_then(|mut t| {
+                        warpspec_trace::reconstruct_step(&mut t, limit).map_err(|e| e.to_string())
+                    });
+                match found {
+                    // the trace's last step comes from the level the search stopped after, and
+                    // fails as one of its steps did. Under a SYMMETRY whose permutations change
+                    // a conjunct's value, the state kept for an orbit decides whether it fails,
+                    // and the trace search keeps the CPU runner's
+                    Ok((path, k)) => {
+                        let depth = path.states.len() as u64 - 1;
+                        if depth != out.totals.depth || !(lo..=hi).contains(&k) {
+                            return to_cpu(format!(
+                                "the search stopped after depth {} on a step whose key is in {lo}..={hi}, \
+                                 and the trace search in the CPU runner's order met its first failing step at \
+                                 depth {depth} with key {k}, which a SYMMETRY that changes a [][A]_v \
+                                 conjunct's value can cause",
+                                out.totals.depth
+                            ));
+                        }
+                        key = k;
+                        ran.behavior = path.states;
+                    }
+                    Err(why) if lo == hi => {
+                        ran.behavior_note = Some(format!(
+                            "no counterexample trace: {why}; rerun with --cpu for the CPU runner's trace"
+                        ));
+                    }
+                    Err(why) => {
+                        return to_cpu(format!(
+                            "at depth {} steps fail different conjuncts, and the trace search that orders them failed: {why}",
+                            out.totals.depth
+                        ));
+                    }
+                }
+            }
+            let Some((property, _)) = live.action.get(((key - 1) / 2) as usize) else {
+                return to_cpu(format!("step key {key} names no conjunct"));
+            };
+            if (key - 1).is_multiple_of(2) {
+                summary["status"] = json!("property_violated");
+                summary["kind"] = json!("action");
+            } else {
+                // the GPU cannot tell a false Assert, which keeps the model on the CPU, from
+                // any other error, as for the liveness pass
+                summary["status"] = json!("property_error");
+                summary["kind"] = json!("action");
+                summary["raised"] = json!("error");
+            }
+            summary["property"] = json!(property);
+            ran.stdout = summary.to_string();
+            Ok(Searched::Ran(ran))
+        }
+    }
 }
 
 /// The plain search, restarted with fourfold frontiers while one fills and `--frontier`
@@ -357,8 +504,10 @@ fn safety(
             // a full frontier lost states the table holds, so only a restart redoes it; a
             // table that also filled starts over small and grows again
             let fills = ERR_FRONTIER_FULL | ERR_TABLE_FULL;
-            let grow_front =
-                stop.err & ERR_FRONTIER_FULL != 0 && stop.err & !fills == 0 && frontier.is_none();
+            // a PROPERTY conjunct that failed on the same level fails again after the restart
+            let grow_front = stop.err & ERR_FRONTIER_FULL != 0
+                && stop.err & !(fills | ERR_PROPERTY) == 0
+                && frontier.is_none();
             if grow_front && fits(k, cap * 4) {
                 cap *= 4;
                 ran.notes.push(format!(
@@ -605,6 +754,7 @@ pub fn run_compact(
             notes: Vec::new(),
             lasso: None,
             behavior: Vec::new(),
+            behavior_note: None,
         }));
     }
     if !(MIN_BUCKETS..=1 << 32).contains(&buckets) {
@@ -700,6 +850,7 @@ pub fn run_compact(
                     notes: Vec::new(),
                     lasso: None,
                     behavior: Vec::new(),
+                    behavior_note: None,
                 }))
             };
         }
@@ -716,6 +867,7 @@ pub fn run_compact(
             notes: Vec::new(),
             lasso: None,
             behavior: Vec::new(),
+            behavior_note: None,
         }));
     }
 
@@ -749,6 +901,7 @@ pub fn run_compact(
         notes: Vec::new(),
         lasso: None,
         behavior: Vec::new(),
+        behavior_note: None,
     }))
 }
 
@@ -1087,7 +1240,14 @@ pub fn stage(
                 describe(report, opts, &Backend::Cpu);
                 return Ok(Stage::Then(Backend::Cpu));
             }
-            None => match run(&model, opts.slots, opts.frontier, false, opts.build_only) {
+            None => match run(
+                &model,
+                opts.slots,
+                opts.frontier,
+                false,
+                opts.build_only,
+                (!opts.no_trace).then(|| opts.trace_limit.unwrap_or(DEFAULT_LIMIT)),
+            ) {
                 Ok(Searched::Ran(r)) => Ok(r),
                 // the liveness pass's limit or order alone: the CPU checks it whole
                 Ok(Searched::Cpu(b)) => return off(report, b),
@@ -1222,7 +1382,11 @@ pub fn stage(
     {
         let start = std::time::Instant::now();
         // as for a safety trace, the verdict stands without it
-        match action_trace(&model, &layout, property, &ran.behavior) {
+        let traced = match ran.behavior_note.take() {
+            Some(note) => Err(note),
+            None => action_trace(&model, &layout, property, &ran.behavior),
+        };
+        match traced {
             Ok(r) => {
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
@@ -1230,6 +1394,22 @@ pub fn stage(
             Err(note) => note_to(report, opts, note),
         }
         report.timings.run_s += start.elapsed().as_secs_f64();
+    }
+    // the search that checks its PROPERTIES itself names the initial state that fails one;
+    // the liveness pass does not
+    if let Verdict::PropertyViolated { kind, property, .. } = &verdict
+        && kind == "initial"
+        && let [state] = &ran.behavior[..]
+        && !opts.no_trace
+    {
+        match gpu_trace::ready(&layout) {
+            Ok(l) => {
+                let r = warpspec_trace::render_initial(l, property, state);
+                report.trace = r.json.get("trace").cloned();
+                report.trace_text = Some(r.text.trim_end().to_string());
+            }
+            Err(e) => note_to(report, opts, e.note()),
+        }
     }
     if let (Some(lasso), Verdict::LivenessViolated { property, .. }) = (&ran.lasso, &verdict)
         && !opts.no_trace

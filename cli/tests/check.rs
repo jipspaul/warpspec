@@ -3649,6 +3649,28 @@ State 6: <Send>
                 .contains("raise --frontier to 2"),
             "{v}"
         );
+
+        // an initial-state predicate alone needs no pass: Metal's search checks it on Init's
+        // state before the level that fills the frontier
+        let step = run(&[
+            "check",
+            "cli/tests/specs/LiveFrontier.tla",
+            "cli/tests/specs/LiveFrontierStep.cfg",
+            "--frontier",
+            "1",
+            "--json",
+        ]);
+        assert_eq!(step.status.code(), Some(13), "{}", stdout(&step));
+        let v = json(&step);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["gpu_ineligible"], Value::Null, "{v}");
+        assert_eq!(
+            v["violation"],
+            serde_json::json!({"kind": "initial", "property": "Q"}),
+            "{v}"
+        );
+        assert_eq!(counts(&v), (1, 1, 0), "{v}");
+        assert_eq!(super::action_trace(&v), ["Initial predicate"], "{v}");
     }
 
     /// A state variable that packs into more than 64 bits is a 128-bit integer, which MSL

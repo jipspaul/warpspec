@@ -19,6 +19,16 @@
 // with bit 31 set. Inserting CASes hi from 0, then lo from 0, and decides only from each
 // word's permanent value, so every thread holding a key stops at the same slot and exactly
 // one of them wins its lo: no spinning, no fences
+//
+// With WS_STEP_PROPS defined (after props.metal), the search also checks the PROPERTIES'
+// conjuncts of a model whose only temporal checks are initial-state and `[][A]_v` ones: each
+// `[][A]_v` conjunct on every step a state of a level generates, and the initial-state
+// conjuncts on Init's states, so such a model needs no liveness pass. A failure stops the
+// search after its level, as an invariant does; the host reads which (the stats' step keys,
+// the seed's `init_keys`) and ranks it after the level's invariants, deadlock and overflow, as
+// the CPU runner's pass does. Under a SYMMETRY the conjuncts are checked on the state the
+// search keeps for each orbit and on the steps from it, as TLC and the CPU runner's search by
+// orbits check them
 
 constant uint MAX_PROBE = 1u << 16;
 
@@ -27,14 +37,21 @@ constant uint ERR_FRONTIER_FULL = 2;
 constant uint ERR_ENCODING = 4;
 constant uint ERR_TABLE_FULL = 8;
 constant uint ERR_DEADLOCK = 16;
+// WS_STEP_PROPS: a step failed, or failed to evaluate, a `[][A]_v` conjunct, or an initial
+// state an initial-state conjunct
+constant uint ERR_STEP_PROPERTY = 512;
+constant uint ERR_INIT_PROPERTY = 1024;
 
 // stats words: generated (lo, hi), generated in model (lo, hi), added (lo, hi), error bits,
-// max of (0xffffffff - failed invariant code)
+// max of (0xffffffff - failed invariant code), then under WS_STEP_PROPS max of (0xffffffff -
+// least step key) and the greatest step key
 constant uint ST_GEN_ALL = 0;
 constant uint ST_GEN_IN = 2;
 constant uint ST_ADDED = 4;
 constant uint ST_ERR = 6;
 constant uint ST_INV = 7;
+constant uint ST_ACT_LO = 8;
+constant uint ST_ACT_HI = 9;
 
 /// A dispatch's scalar arguments
 struct Args {
@@ -132,6 +149,14 @@ struct DevSink {
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
+#ifdef WS_STEP_PROPS
+    // whether `cur` is a state whose steps are checked, which Init's states are not
+    uint stepping;
+    State cur;
+    // the least and greatest step key this thread saw, 0xffffffff and 0 for none
+    uint act_lo;
+    uint act_hi;
+#endif
 
     void generated() {
         gen_all += 1;
@@ -142,7 +167,8 @@ struct DevSink {
     }
 
     // a pruned successor is never inserted, but its failed checks stop the search as a kept
-    // state's do; a PROPERTY conjunct is the liveness pass's
+    // state's do; a PROPERTY conjunct is the liveness pass's, and the generator refuses a
+    // model that checks one on pruned steps for this search too (lir's `lower_model`)
     void pruned(uint code) {
         if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
             err |= ERR_ENCODING;
@@ -160,6 +186,18 @@ struct DevSink {
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }
+#ifdef WS_STEP_PROPS
+        // TLC checks the conjuncts on every step to a state the CONSTRAINT keeps, new or not;
+        // a level that filled the table runs again, checking each step then
+        if (stepping != 0) {
+            uint key = ws_step_key(cur, s);
+            if (key != 0) {
+                err |= ERR_STEP_PROPERTY;
+                act_lo = min(act_lo, key);
+                act_hi = max(act_hi, key);
+            }
+        }
+#endif
         uint r = ws_insert(table, k, fingerprint(s), stats + ST_ERR);
         if (r == 2) {
             err |= ERR_TABLE_FULL;
@@ -198,6 +236,10 @@ inline void ws_flush(device atomic_uint* stats, thread const DevSink& s) {
     uint c = simd_sum(s.added);
     uint e = simd_or(s.err);
     uint m = simd_max(s.inv == 0 ? 0u : 0xffffffffu - s.inv);
+#ifdef WS_STEP_PROPS
+    uint alo = simd_min(s.act_lo);
+    uint ahi = simd_max(s.act_hi);
+#endif
     if (simd_is_first()) {
         ws_add64(stats + ST_GEN_ALL, a);
         ws_add64(stats + ST_GEN_IN, b);
@@ -208,6 +250,12 @@ inline void ws_flush(device atomic_uint* stats, thread const DevSink& s) {
         if (m != 0) {
             atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
         }
+#ifdef WS_STEP_PROPS
+        if (ahi != 0) {
+            atomic_fetch_max_explicit(stats + ST_ACT_LO, 0xffffffffu - alo, memory_order_relaxed);
+            atomic_fetch_max_explicit(stats + ST_ACT_HI, ahi, memory_order_relaxed);
+        }
+#endif
     }
 }
 
@@ -225,10 +273,30 @@ inline DevSink ws_sink(device atomic_uint* table, device ulong* next, device ato
     s.added = 0;
     s.err = 0;
     s.inv = 0;
+#ifdef WS_STEP_PROPS
+    s.stepping = 0;
+    s.act_lo = 0xffffffffu;
+    s.act_hi = 0;
+#endif
     return s;
 }
 
-/// Inserts the initial states in `cur` and appends the new ones to `next`
+#ifdef WS_STEP_PROPS
+/// Checks the initial-state conjuncts on Init's state `i`, `s`, writing its key
+/// (props.metal's ws_init_key) to `init_keys[i]`
+inline void ws_seed_props(thread DevSink& sink, device uint* init_keys, ulong i,
+                          thread const State& s) {
+    uint key = ws_init_key(s);
+    init_keys[i] = key;
+    if (key != 0) {
+        sink.err |= ERR_INIT_PROPERTY;
+    }
+}
+#endif
+
+/// Inserts the initial states in `cur` and appends the new ones to `next`. Under
+/// WS_STEP_PROPS every one gets its key, a state Init lists twice the same key each time, so
+/// the host's first key in Init's order is the first distinct state's, as the CPU runner's
 kernel void ws_seed(
     device const ulong* cur [[buffer(0)]],
     device ulong* next [[buffer(1)]],
@@ -236,19 +304,27 @@ kernel void ws_seed(
     device atomic_uint* table [[buffer(3)]],
     device atomic_uint* stats [[buffer(4)]],
     constant Args& a [[buffer(5)]],
+#ifdef WS_STEP_PROPS
+    device uint* init_keys [[buffer(6)]],
+#endif
     uint tid [[thread_position_in_grid]])
 {
     DevSink sink = ws_sink(table, next, next_len, stats, a);
     if (ulong(tid) < a.n) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         sink.emit(s);
+#ifdef WS_STEP_PROPS
+        ws_seed_props(sink, init_keys, ulong(tid), s);
+#endif
     }
     ws_flush(stats, sink);
 }
 
 /// ws_seed on one thread, in Init's order. Under SYMMETRY the state a search keeps for an
 /// orbit is the one it expands, and its successors, and so the generated count, can differ
-/// from another member's; TLC keeps the first Init lists, which parallel threads would race for
+/// from another member's; TLC keeps the first Init lists, which parallel threads would race for.
+/// Under WS_STEP_PROPS only that state is checked, as the CPU runner's search by orbits checks
+/// the states it keeps; another member of its orbit gets key 0
 kernel void ws_seed_ordered(
     device const ulong* cur [[buffer(0)]],
     device ulong* next [[buffer(1)]],
@@ -256,13 +332,26 @@ kernel void ws_seed_ordered(
     device atomic_uint* table [[buffer(3)]],
     device atomic_uint* stats [[buffer(4)]],
     constant Args& a [[buffer(5)]],
+#ifdef WS_STEP_PROPS
+    device uint* init_keys [[buffer(6)]],
+#endif
     uint tid [[thread_position_in_grid]])
 {
     DevSink sink = ws_sink(table, next, next_len, stats, a);
     if (tid == 0) {
         for (ulong i = 0; i < a.n; i++) {
             State s = ws_load(cur + i * WS_W);
+#ifdef WS_STEP_PROPS
+            uint before = sink.added;
             sink.emit(s);
+            if (sink.added != before) {
+                ws_seed_props(sink, init_keys, i, s);
+            } else {
+                init_keys[i] = 0;
+            }
+#else
+            sink.emit(s);
+#endif
         }
     }
     ws_flush(stats, sink);
@@ -304,6 +393,10 @@ kernel void ws_expand(
     sink.err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed) & ERR_TABLE_FULL;
     if (tid < ctl[CTL_N]) {
         State s = ws_load(cur + ulong(tid) * WS_W);
+#ifdef WS_STEP_PROPS
+        sink.stepping = 1;
+        sink.cur = s;
+#endif
         if (successors(s, sink) == 0 && a.deadlock != 0) {
             sink.err |= ERR_DEADLOCK;
         }

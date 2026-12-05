@@ -77,6 +77,9 @@ pub struct Emitted {
     pub pruned_slots: Vec<u32>,
     /// `cursor_words` words per pruned record
     pub pruned_its: Vec<u64>,
+    /// Each successor's step key (`Expansion::steps`), from a backend that checks `[][A]_v`
+    /// conjuncts; empty otherwise
+    pub steps: Vec<u32>,
 }
 
 impl Counted {
@@ -182,6 +185,7 @@ impl Counted {
             kids: e.kids,
             parents,
             slots: e.slots,
+            steps: e.steps,
         }
     }
 }
@@ -261,11 +265,14 @@ mod tests {
             pruned_codes: vec![1, 2, 3],
             pruned_slots: vec![1, 0, 1],
             pruned_its: vec![5, 6, 7, 8, 9, 10],
+            steps: vec![0, 3, 0, 0, 0],
         };
         let x = c.expansion(&all, true, 2, e);
         assert_eq!(x.dead, Some(1));
         assert_eq!(x.over, Some((2, 1, Some(4))));
         assert_eq!(x.parents, vec![0, 0, 2, 2, 2]);
+        // the step keys pass through, kid by kid
+        assert_eq!(x.steps, vec![0, 3, 0, 0, 0]);
         assert_eq!(
             x.pruned
                 .iter()
@@ -287,6 +294,7 @@ mod tests {
                 pruned_codes: vec![0; 3],
                 pruned_slots: vec![0; 3],
                 pruned_its: vec![0; 6],
+                steps: Vec::new(),
             },
         );
         assert_eq!(quiet.dead, None);

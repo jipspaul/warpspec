@@ -277,6 +277,7 @@ impl Expand for Tracer {
                 pruned_codes: read_u32s(&pcode, p)?,
                 pruned_slots: read_u32s(&pslot, p)?,
                 pruned_its: pit.download_prefix(p * cw)?,
+                steps: Vec::new(),
             };
         }
         Ok(counted.expansion(&o, self.check_deadlock, cw, e))

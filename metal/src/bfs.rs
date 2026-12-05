@@ -81,6 +81,13 @@ pub const ERR_ENCODING: u64 = 4;
 pub const ERR_TABLE_FULL: u64 = 8;
 pub const ERR_DEADLOCK: u64 = 16;
 pub const ERR_SET_FULL: u64 = 32;
+/// A step failed, or failed to evaluate, one of the PROPERTIES' `[][A]_v` conjuncts, which a
+/// model with `Model::step_props` has its search check (`Outcome::props` says which)
+pub const ERR_STEP_PROPERTY: u64 = 512;
+/// An initial state failed, or failed to evaluate, an initial-state conjunct
+pub const ERR_INIT_PROPERTY: u64 = 1024;
+/// Both property bits, which rank after every other stop of their level
+pub const ERR_PROPERTY: u64 = ERR_STEP_PROPERTY | ERR_INIT_PROPERTY;
 
 /// The counts TLC reports
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,8 +121,29 @@ pub struct Outcome {
     /// The table's final size, log2 of its slots
     pub slots_log2: u32,
     pub stop: Option<Stop>,
+    /// What the checks of the PROPERTIES' conjuncts found when the stop has an
+    /// `ERR_PROPERTY` bit
+    pub props: Option<PropFail>,
     pub opts: Options,
 }
+
+/// The PROPERTIES' conjuncts a search of a model with `Model::step_props` found failing
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PropFail {
+    /// Init's states' keys, in Init's order (msl/props.metal `ws_init_key`): 0, k + 1 for a
+    /// state whose first false initial-state conjunct is k, `INIT_ERR | c` for one whose state
+    /// atom c - 1 failed to evaluate. Under SYMMETRY a state another of its orbit came before
+    /// has 0
+    Init(Vec<u32>),
+    /// The least and greatest step key of the level the search stopped after (msl/props.metal
+    /// `ws_step_key`): 2k + 1 for a step whose first false `[][A]_v` conjunct is k, 2k + 2 for
+    /// one where evaluating conjunct k failed first
+    Step { lo: u32, hi: u32 },
+}
+
+/// The bit of an initial state's key that says an atom failed to evaluate (msl/props.metal
+/// `WS_INIT_ERR`)
+pub const INIT_ERR: u32 = 0x8000_0000;
 
 /// Scalar arguments, laid out as msl/bfs.metal's `Args`
 #[repr(C)]
@@ -135,8 +163,9 @@ impl Args {
     }
 }
 
-/// Words of the stats buffer: three 64-bit counters as uint pairs, error bits, invariant key
-pub(crate) const STATS_WORDS: usize = 8;
+/// Words of the stats buffer: three 64-bit counters as uint pairs, error bits, invariant key,
+/// then the least and greatest step key (msl/bfs.metal `ST_ACT_*`)
+pub(crate) const STATS_WORDS: usize = 10;
 /// Words of the level control buffer (msl/bfs.metal `CTL_*`): the states in the next
 /// level, whether the search stopped or paused, the depth and the widest level, and the
 /// generated counters before the level in `cur`
@@ -173,6 +202,8 @@ pub(crate) struct Stats {
     pub added: u64,
     pub err: u64,
     pub inv: u32,
+    /// The least and greatest step key the search saw, if any
+    pub act: Option<(u32, u32)>,
 }
 
 pub(crate) fn read_stats(b: &Buffer) -> Stats {
@@ -185,6 +216,7 @@ pub(crate) fn read_stats(b: &Buffer) -> Stats {
         added: pair(4),
         err: u64::from(w[6]),
         inv: if w[7] == 0 { 0 } else { u32::MAX - w[7] },
+        act: (w[9] != 0).then(|| (u32::MAX - w[8], w[9])),
     }
 }
 
@@ -279,6 +311,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let stats = gpu.buffer(STATS_WORDS * 4, "stats")?;
     let ctl = gpu.buffer(CTL_WORDS * 4, "level control")?;
     let grid = gpu.buffer(12, "dispatch grid")?;
+    // the seed's key for each initial state, under the model's `step_props`
+    let props = model.step_props().is_some();
+    let init_keys = gpu.buffer((n_init as usize).max(1) * 4, "initial state keys")?;
     // SAFETY: nothing is queued
     unsafe {
         front[0]
@@ -352,10 +387,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         // levels first..first + count, each an expand sized by the step before it
         let encode = |b: &mut Batch, first: u64, count: u64| {
             for level in first..first + count {
+                // the seed's arguments: the level's first six, and the initial states' keys
+                let mut seed_args = level_args(0);
+                seed_args[6] = Arg::Buf(&init_keys);
+                let seed_args = &seed_args[..if props { 7 } else { 6 }];
                 if level == 0 && model.meta.symmetry {
-                    b.dispatch(&seed_ordered, &level_args(0)[..6], 1, 1);
+                    b.dispatch(&seed_ordered, seed_args, 1, 1);
                 } else if level == 0 {
-                    b.dispatch(&seed, &level_args(0)[..6], n_init, group);
+                    b.dispatch(&seed, seed_args, n_init, group);
                 } else {
                     b.dispatch_indirect(&expand, &level_args(level), &grid, 0, group);
                 }
@@ -490,6 +529,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         err: st.err,
         inv: st.inv,
     });
+    let props = if st.err & ERR_INIT_PROPERTY != 0 {
+        // SAFETY: every command buffer finished
+        Some(PropFail::Init(unsafe { init_keys.slice::<u32>(n_init as usize) }.to_vec()))
+    } else {
+        st.act
+            .filter(|_| st.err & ERR_STEP_PROPERTY != 0)
+            .map(|(lo, hi)| PropFail::Step { lo, hi })
+    };
 
     Ok(Outcome {
         totals: tot,
@@ -502,6 +549,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         grows,
         slots_log2: k,
         stop,
+        props,
         opts: Options {
             group,
             ..opts.clone()

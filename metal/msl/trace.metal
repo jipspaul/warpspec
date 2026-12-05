@@ -9,7 +9,8 @@
 // check TLC still makes on it with `code`, the slot's cursor at `from`, and returns what
 // `successors` returns (0 is a deadlock). One thread expands one state; the host lays the
 // successors out by parent, so the order a level's states are found in is the CPU runner's,
-// whatever order threads run in
+// whatever order threads run in. With WS_STEP_PROPS (props.metal), ws_tr_emit also writes each
+// successor's step key, which a trace to a step that fails a `[][A]_v` conjunct searches for
 
 /// The number of states a dispatch covers
 struct TrArgs {
@@ -70,7 +71,8 @@ struct TrCount {
 };
 
 /// Writes a state's successors from `at` on, each with its fingerprint, invariant code and
-/// slot, and its failed pruned ones from `pat` on, each with its code, slot and cursor
+/// slot (and under WS_STEP_PROPS its step key), and its failed pruned ones from `pat` on, each
+/// with its code, slot and cursor
 struct TrEmit {
     device ulong* out;
     device ulong* fp;
@@ -81,12 +83,19 @@ struct TrEmit {
     device uint* pslot;
     device ulong* pit;
     ulong pat;
+#ifdef WS_STEP_PROPS
+    device uint* step;
+    State parent;
+#endif
 
     void emit(uint k, thread const State& t) {
         ws_store(out + at * WS_W, t);
         fp[at] = fingerprint(t);
         code[at] = invariants_hold(t);
         slot[at] = k;
+#ifdef WS_STEP_PROPS
+        step[at] = ws_step_key(parent, t);
+#endif
         at += 1;
     }
 
@@ -151,6 +160,9 @@ kernel void ws_tr_emit(
     device uint* pslot [[buffer(8)]],
     device ulong* pit [[buffer(9)]],
     constant TrArgs& a [[buffer(10)]],
+#ifdef WS_STEP_PROPS
+    device uint* step [[buffer(11)]],
+#endif
     uint tid [[thread_position_in_grid]])
 {
     if (ulong(tid) >= a.n) {
@@ -158,6 +170,10 @@ kernel void ws_tr_emit(
     }
     State s = ws_load(cur + ulong(tid) * WS_W);
     TrEmit e;
+#ifdef WS_STEP_PROPS
+    e.step = step;
+    e.parent = s;
+#endif
     e.out = out;
     e.fp = fp;
     e.code = code;

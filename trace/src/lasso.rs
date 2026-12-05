@@ -175,6 +175,24 @@ pub fn render_action<X: Expand>(
     })
 }
 
+/// `state`, an initial state that fails the initial-state conjunct of PROPERTY `property`,
+/// decoded with `layout`, as TLC prints it and as JSON (`{"violation": {"kind": "initial",
+/// "name"}, "trace": [step]}`), as the CPU runner's `render_initial_property` renders it
+pub fn render_initial(layout: &Layout, property: &str, state: &[u64]) -> Rendered {
+    let text = format!(
+        "Error: Property {property} is violated by the initial state:\n{}\n\n",
+        layout.fmt_state(state)
+    );
+    let step = step_json(&layout.decode(state), 1, "Initial predicate", None);
+    Rendered {
+        text,
+        json: json!({
+            "trace": [step],
+            "violation": {"kind": "initial", "name": property},
+        }),
+    }
+}
+
 /// For each step `(from, to)`, the first slot whose successor of `from` is `to`, expanding
 /// each distinct `from` once
 fn slots_between<X: Expand>(
