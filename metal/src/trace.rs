@@ -223,7 +223,9 @@ impl Expand for Tracer {
             let pcode = self.gpu.buffer(p * 4, "pruned codes")?;
             let pslot = self.gpu.buffer(p * 4, "pruned slots")?;
             let pit = self.gpu.buffer(p * cw * 8, "pruned cursors")?;
-            let step = self.gpu.buffer(if self.steps { k * 4 } else { 4 }, "step keys")?;
+            let step = self
+                .gpu
+                .buffer(if self.steps { k * 4 } else { 4 }, "step keys")?;
             let args = TrArgs { n: o.done as u64 };
             let list = [
                 Arg::Buf(&cur),
@@ -254,7 +256,11 @@ impl Expand for Tracer {
                     pruned_codes: read(&pcode, p),
                     pruned_slots: read(&pslot, p),
                     pruned_its: read(&pit, p * cw),
-                    steps: if self.steps { read(&step, k) } else { Vec::new() },
+                    steps: if self.steps {
+                        read(&step, k)
+                    } else {
+                        Vec::new()
+                    },
                 };
             }
         }

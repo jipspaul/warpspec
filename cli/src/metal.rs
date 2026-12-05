@@ -295,7 +295,9 @@ fn props(
     trace_limit: Option<u64>,
     mut ran: Ran,
 ) -> Result<Searched, Stop> {
-    let live = model.step_props().expect("a model whose search checks its PROPERTIES");
+    let live = model
+        .step_props()
+        .expect("a model whose search checks its PROPERTIES");
     let mut summary = summary(model, out, cap);
     let to_cpu = |why: String| {
         Ok(Searched::Cpu(Blocker::new(

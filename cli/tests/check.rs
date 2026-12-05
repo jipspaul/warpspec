@@ -2864,7 +2864,11 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         .iter()
         .map(|b| &b["subject"]["name"])
         .collect();
-    assert_eq!(names, [&Value::from("Owned"), &Value::from("Visits")], "{v}");
+    assert_eq!(
+        names,
+        [&Value::from("Owned"), &Value::from("Visits")],
+        "{v}"
+    );
     let b = &v["blockers"][1];
     assert_eq!(b["kind"], "liveness", "{v}");
     assert!(

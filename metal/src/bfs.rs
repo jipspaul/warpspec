@@ -531,7 +531,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     });
     let props = if st.err & ERR_INIT_PROPERTY != 0 {
         // SAFETY: every command buffer finished
-        Some(PropFail::Init(unsafe { init_keys.slice::<u32>(n_init as usize) }.to_vec()))
+        Some(PropFail::Init(
+            unsafe { init_keys.slice::<u32>(n_init as usize) }.to_vec(),
+        ))
     } else {
         st.act
             .filter(|_| st.err & ERR_STEP_PROPERTY != 0)

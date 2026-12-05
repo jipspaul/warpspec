@@ -361,10 +361,7 @@ pub fn reconstruct<X: Expand>(
 /// each state's successors in Next's order, to a state seen before or not, as TLC checks the
 /// conjuncts on every step. The path ends at the state the step reaches, which `limit` does
 /// not count, as a deadlock's search looks on past it within a level
-pub fn reconstruct_step<X: Expand>(
-    x: &mut X,
-    limit: u64,
-) -> Result<(Path, u32), Error<X::Error>> {
+pub fn reconstruct_step<X: Expand>(x: &mut X, limit: u64) -> Result<(Path, u32), Error<X::Error>> {
     search(x, Seek::Step, limit).map(|(p, key)| (p, key.unwrap_or(0)))
 }
 
@@ -458,7 +455,8 @@ fn search<X: Expand>(
             // the kids come grouped by parent in the run's order, and in Next's order within a
             // parent, so the first failing step is the one a one-worker search meets first
             if matches!(seek, Seek::Step)
-                && let Some(k) = (0..out.steps.len().min(out.kids.len())).find(|&k| out.steps[k] != 0)
+                && let Some(k) =
+                    (0..out.steps.len().min(out.kids.len())).find(|&k| out.steps[k] != 0)
             {
                 let t = out.kids.words[k * w..(k + 1) * w].to_vec();
                 let parent = start + out.parents[k] as usize;
@@ -677,7 +675,11 @@ mod tests {
             };
             let (p, key) = reconstruct_step(&mut c, 100).unwrap();
             assert_eq!(p.states, states(&[0, 1, 2]), "run {run}");
-            assert_eq!((p.slots, p.end, key), (vec![0, 0], End::Last, 3), "run {run}");
+            assert_eq!(
+                (p.slots, p.end, key),
+                (vec![0, 0], End::Last, 3),
+                "run {run}"
+            );
 
             // a step from level 2's [3, 4]: 3's slot 1 comes before 4's slot 0
             let mut c = Counter {

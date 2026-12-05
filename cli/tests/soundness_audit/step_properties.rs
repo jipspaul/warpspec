@@ -113,7 +113,12 @@ fn steps(v: &Value) -> Vec<(String, Value)> {
         .as_array()
         .unwrap_or_else(|| panic!("a trace: {v}"))
         .iter()
-        .map(|s| (s["action"].as_str().expect("action").to_string(), s["vars"].clone()))
+        .map(|s| {
+            (
+                s["action"].as_str().expect("action").to_string(),
+                s["vars"].clone(),
+            )
+        })
         .collect()
 }
 
