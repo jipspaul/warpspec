@@ -85,6 +85,11 @@ pub struct Expansion {
     pub parents: Vec<u32>,
     /// The slot that built each kid
     pub slots: Vec<u32>,
+    /// Each kid's step key, from a backend that checks the PROPERTIES' `[][A]_v` conjuncts on
+    /// the step from its parent (Metal's `WS_STEP_PROPS`): 0 when the step holds every one,
+    /// 2k + 1 when conjunct k is the first that is false, 2k + 2 when evaluating conjunct k is
+    /// the first to fail. Empty from a backend that does not check them
+    pub steps: Vec<u32>,
 }
 
 /// A backend's successor function, run over many states at once
@@ -322,6 +327,17 @@ enum Found {
     Kept(usize, usize),
     Overflow(usize, usize, u32, Option<u64>),
     PrunedOf(usize, usize, PrunedEnd),
+    /// A step from the state at (level, index) that fails a `[][A]_v` conjunct: the state it
+    /// reaches, the slot that built it and its step key
+    Step(usize, usize, Vec<u64>, u32, u32),
+}
+
+/// What a search looks for: a failure `Target` names, or a step that fails a `[][A]_v`
+/// conjunct
+#[derive(Clone, Copy)]
+enum Seek {
+    Target(Target),
+    Step,
 }
 
 /// Finds a shortest path to a state that fails as `target` says, keeping at most `limit`
@@ -336,11 +352,34 @@ pub fn reconstruct<X: Expand>(
     target: Target,
     limit: u64,
 ) -> Result<Path, Error<X::Error>> {
+    search(x, Seek::Target(target), limit).map(|(p, _)| p)
+}
+
+/// The shortest behavior whose last step fails one of the PROPERTIES' `[][A]_v` conjuncts,
+/// and that step's key (`Expansion::steps`), from a backend that checks them: the first such
+/// step in the order the CPU runner's search generates steps, a level's states in order and
+/// each state's successors in Next's order, to a state seen before or not, as TLC checks the
+/// conjuncts on every step. The path ends at the state the step reaches, which `limit` does
+/// not count, as a deadlock's search looks on past it within a level
+pub fn reconstruct_step<X: Expand>(x: &mut X, limit: u64) -> Result<(Path, u32), Error<X::Error>> {
+    search(x, Seek::Step, limit).map(|(p, key)| (p, key.unwrap_or(0)))
+}
+
+/// `reconstruct` and `reconstruct_step`: the path, and the failing step's key when it ends at one
+fn search<X: Expand>(
+    x: &mut X,
+    seek: Seek,
+    limit: u64,
+) -> Result<(Path, Option<u32>), Error<X::Error>> {
     let w = x.words().max(1);
-    let hit = |code: u32| matches!(target, Target::Invariant(want) if code == want);
-    // deadlock and overflow searches look on past the limit within a level, for a state
-    // with no successor or an overflowing one
-    let scan = matches!(target, Target::Deadlock | Target::Overflow);
+    let target = match seek {
+        Seek::Target(t) => Some(t),
+        Seek::Step => None,
+    };
+    let hit = |code: u32| matches!(target, Some(Target::Invariant(want)) if code == want);
+    // deadlock, overflow and step searches look on past the limit within a level, for a
+    // state with no successor, an overflowing one or a failing step from it
+    let scan = !matches!(target, Some(Target::Invariant(_)));
     let mut seen = FpSet::default();
     let mut levels: Vec<Level> = Vec::new();
 
@@ -369,7 +408,7 @@ pub fn reconstruct<X: Expand>(
     if bad.is_none()
         && let Some(j) = x.init_pruned().iter().position(|&c| hit(c))
     {
-        return Ok(pruned_init(j));
+        return Ok((pruned_init(j), None));
     }
 
     let found = loop {
@@ -407,11 +446,21 @@ pub fn reconstruct<X: Expand>(
             // invariant, so a deadlocked state in this level ends the path; an overflow
             // stops the run at the level it is found in too
             match (target, out.dead, out.over) {
-                (Target::Deadlock, Some(i), _) => stop = Some(Found::Kept(d, start + i)),
-                (Target::Overflow, _, Some((i, k, site))) => {
+                (Some(Target::Deadlock), Some(i), _) => stop = Some(Found::Kept(d, start + i)),
+                (Some(Target::Overflow), _, Some((i, k, site))) => {
                     stop = Some(Found::Overflow(d, start + i, k, site))
                 }
                 _ => {}
+            }
+            // the kids come grouped by parent in the run's order, and in Next's order within a
+            // parent, so the first failing step is the one a one-worker search meets first
+            if matches!(seek, Seek::Step)
+                && let Some(k) =
+                    (0..out.steps.len().min(out.kids.len())).find(|&k| out.steps[k] != 0)
+            {
+                let t = out.kids.words[k * w..(k + 1) * w].to_vec();
+                let parent = start + out.parents[k] as usize;
+                stop = Some(Found::Step(d, parent, t, out.slots[k], out.steps[k]));
             }
             if stop.is_some() {
                 break;
@@ -470,10 +519,15 @@ pub fn reconstruct<X: Expand>(
         levels.push(next);
     };
 
+    let mut last = None;
     let ((mut d, mut i), end) = match found {
         Found::Kept(d, i) => ((d, i), End::Last),
         Found::Overflow(d, i, k, site) => ((d, i), End::Overflow(k, site)),
         Found::PrunedOf(d, i, p) => ((d, i), End::Pruned(p)),
+        Found::Step(d, i, t, slot, key) => {
+            last = Some((t, slot, key));
+            ((d, i), End::Last)
+        }
     };
     let state = |lv: &Level, i: usize| lv.words[i * w..(i + 1) * w].to_vec();
     let mut states = vec![state(&levels[d], i)];
@@ -486,7 +540,12 @@ pub fn reconstruct<X: Expand>(
     }
     states.reverse();
     slots.reverse();
-    Ok(Path { states, slots, end })
+    let key = last.map(|(t, slot, key)| {
+        states.push(t);
+        slots.push(slot);
+        key
+    });
+    Ok((Path { states, slots, end }, key))
 }
 
 #[cfg(test)]
@@ -508,6 +567,9 @@ mod tests {
         /// The state whose slot 1 overflows
         over: Option<u64>,
         init_pruned: Vec<u32>,
+        /// The steps `(from, slot)` that fail a `[][A]_v` conjunct, with their keys; empty, the
+        /// backend checks none and leaves `Expansion::steps` empty
+        fail_steps: Vec<(u64, u32, u32)>,
     }
 
     impl Expand for Counter {
@@ -568,6 +630,10 @@ mod tests {
                     e.kids.codes.push(u32::from(t == self.bad));
                     e.parents.push(i as u32);
                     e.slots.push(slot);
+                    if !self.fail_steps.is_empty() {
+                        let key = self.fail_steps.iter().find(|f| (f.0, f.1) == (x, slot));
+                        e.steps.push(key.map_or(0, |f| f.2));
+                    }
                 }
             }
             Ok(e)
@@ -593,7 +659,55 @@ mod tests {
             prune: None,
             over: None,
             init_pruned: Vec::new(),
+            fail_steps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finds_the_first_failing_step_in_the_runners_order() {
+        let states = |xs: &[u64]| xs.iter().map(|&x| vec![x]).collect::<Vec<_>>();
+        for run in [1, 2, 64] {
+            // level 1 is [1, 2]: 1's slot 0 steps to 2, seen in that level, and fails before
+            // 2's slot 0 to 3, though both lead to states seen before
+            let mut c = Counter {
+                fail_steps: vec![(2, 0, 1), (1, 0, 3)],
+                ..counter(&[0], 9, 100, run)
+            };
+            let (p, key) = reconstruct_step(&mut c, 100).unwrap();
+            assert_eq!(p.states, states(&[0, 1, 2]), "run {run}");
+            assert_eq!(
+                (p.slots, p.end, key),
+                (vec![0, 0], End::Last, 3),
+                "run {run}"
+            );
+
+            // a step from level 2's [3, 4]: 3's slot 1 comes before 4's slot 0
+            let mut c = Counter {
+                fail_steps: vec![(4, 0, 2), (3, 1, 5)],
+                ..counter(&[0], 9, 100, run)
+            };
+            let (p, key) = reconstruct_step(&mut c, 100).unwrap();
+            assert_eq!(p.states, states(&[0, 1, 3, 5]), "run {run}");
+            assert_eq!((p.slots, key), (vec![0, 1, 1], 5), "run {run}");
+
+            // the states before the step's level count against the limit: [0], [1, 2], [3, 4]
+            let mut c = Counter {
+                fail_steps: vec![(4, 1, 1)],
+                ..counter(&[0], 9, 100, run)
+            };
+            assert!(matches!(reconstruct_step(&mut c, 4), Err(Error::Limit(4))));
+            let (p, key) = reconstruct_step(&mut c, 5).unwrap();
+            assert_eq!((p.states, key), (states(&[0, 2, 4, 6]), 1), "run {run}");
+        }
+        // no step fails: the search ends having reached none
+        let mut c = Counter {
+            fail_steps: vec![(100, 0, 1)],
+            ..counter(&[0], 9, 100, 4)
+        };
+        assert!(matches!(
+            reconstruct_step(&mut c, 100),
+            Err(Error::Unreached(_))
+        ));
     }
 
     #[test]

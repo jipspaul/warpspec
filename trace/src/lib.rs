@@ -20,12 +20,12 @@ pub mod search;
 pub mod twopass;
 pub mod value;
 
-pub use lasso::{Lasso, render_action, render_lasso};
+pub use lasso::{Lasso, render_action, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{FAULT_ASSERT, FAULT_EVAL, Failure, InvKind, Rendered, render};
 pub use search::{
     DEFAULT_LIMIT, End, Expand, Expansion, Path, PrunedEnd, PrunedKid, States, Target, label,
-    pruned_init, reconstruct,
+    pruned_init, reconstruct, reconstruct_step,
 };
 pub use value::Val;
 

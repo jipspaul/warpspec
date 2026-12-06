@@ -25,3 +25,6 @@ mod maps;
 
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/step_properties.rs"]
+mod step_properties;

@@ -49,6 +49,8 @@ pub struct Tracer {
     init_pruned: Vec<u32>,
     cursor_words: usize,
     check_deadlock: bool,
+    /// Whether the kernels give each successor's step key (`Model::step_props`)
+    steps: bool,
     max_run: usize,
     /// MSL compile and pipeline creation
     pub compile_s: f64,
@@ -89,6 +91,7 @@ impl Tracer {
             }),
             cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
             check_deadlock: model.meta.check_deadlock,
+            steps: model.step_props().is_some(),
             max_run: max_run.clamp(1, MAX_RUN),
             compile_s: t.elapsed().as_secs_f64(),
             gpu_s: 0.0,
@@ -203,9 +206,10 @@ impl Expand for Tracer {
         // a saturated count stops here, before the emit pass's buffers are sized from it
         let counted = Counted::new(counts.0, counts.1, counts.2, counts.3, counts.4)?;
         let cw = self.cursor_words;
-        // a successor's words, fingerprint, code and slot; a pruned record's code, slot and
-        // cursor
-        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 8, KIDS_BYTES);
+        // a successor's words, fingerprint, code and slot, and its step key; a pruned record's
+        // code, slot and cursor
+        let kid_bytes = (w as u64) * 8 + 16 + if self.steps { 4 } else { 0 };
+        let o = counted.offsets(kid_bytes, (cw as u64) * 8 + 8, KIDS_BYTES);
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             // a buffer of at least one element each, as the kernel binds them all
@@ -219,25 +223,26 @@ impl Expand for Tracer {
             let pcode = self.gpu.buffer(p * 4, "pruned codes")?;
             let pslot = self.gpu.buffer(p * 4, "pruned slots")?;
             let pit = self.gpu.buffer(p * cw * 8, "pruned cursors")?;
+            let step = self
+                .gpu
+                .buffer(if self.steps { k * 4 } else { 4 }, "step keys")?;
             let args = TrArgs { n: o.done as u64 };
-            self.gpu_s += run(
-                &self.gpu,
-                &self.emit,
-                &[
-                    Arg::Buf(&cur),
-                    Arg::Buf(&starts),
-                    Arg::Buf(&words),
-                    Arg::Buf(&fp),
-                    Arg::Buf(&code),
-                    Arg::Buf(&slot),
-                    Arg::Buf(&pstarts),
-                    Arg::Buf(&pcode),
-                    Arg::Buf(&pslot),
-                    Arg::Buf(&pit),
-                    Arg::Bytes(bytes_of(&args)),
-                ],
-                o.done,
-            )?;
+            let list = [
+                Arg::Buf(&cur),
+                Arg::Buf(&starts),
+                Arg::Buf(&words),
+                Arg::Buf(&fp),
+                Arg::Buf(&code),
+                Arg::Buf(&slot),
+                Arg::Buf(&pstarts),
+                Arg::Buf(&pcode),
+                Arg::Buf(&pslot),
+                Arg::Buf(&pit),
+                Arg::Bytes(bytes_of(&args)),
+                Arg::Buf(&step),
+            ];
+            let list = &list[..if self.steps { 12 } else { 11 }];
+            self.gpu_s += run(&self.gpu, &self.emit, list, o.done)?;
             let (k, p) = (o.total_kids, o.total_pruned);
             // SAFETY: the dispatch finished
             unsafe {
@@ -251,6 +256,11 @@ impl Expand for Tracer {
                     pruned_codes: read(&pcode, p),
                     pruned_slots: read(&pslot, p),
                     pruned_its: read(&pit, p * cw),
+                    steps: if self.steps {
+                        read(&step, k)
+                    } else {
+                        Vec::new()
+                    },
                 };
             }
         }

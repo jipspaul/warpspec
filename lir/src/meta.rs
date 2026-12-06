@@ -213,6 +213,13 @@ impl LiveMeta {
         (self.step_atoms as usize).div_ceil(64).max(1)
     }
 
+    /// Whether every conjunct is an initial-state or a `[][A]_v` one, which a search checks
+    /// on Init's states and on each step Next generates, with no state graph: the generator
+    /// lowers fairness only beside a liveness check, so such a model has none
+    pub fn steps_only(&self) -> bool {
+        self.checks.is_empty()
+    }
+
     /// Whether every index in the tables is in range: a name per atom, fairness and property
     /// atoms of their kind, and literals, successors and acceptance sets within their check.
     /// The model ABI passes the atom names without a length, so a host reads exactly
