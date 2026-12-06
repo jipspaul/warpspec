@@ -43,11 +43,14 @@ pub struct Config {
     pub ram: u64,
 }
 
-/// Errors a search step found: error bits and the lowest failed-invariant code, or 0
+/// Errors a search step found: error bits, the lowest failed-invariant code, or 0, and the
+/// least and greatest key of a step that failed a PROPERTY's `[][A]_v` conjunct
+/// (msl/props.metal), if any
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Faults {
     pub err: u64,
     pub inv: u32,
+    pub act: Option<(u32, u32)>,
 }
 
 /// The lowest nonzero of two invariant codes, so the first invariant to fail is reported
@@ -62,17 +65,18 @@ impl Faults {
     pub(crate) fn add(&mut self, f: Faults) {
         self.err |= f.err;
         self.inv = first_failure(self.inv, f.inv);
+        self.act = match (self.act, f.act) {
+            (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+            (a, b) => a.or(b),
+        };
     }
 
-    /// The stop these faults end the search with, if any
-    fn stop(self) -> Result<(), Halt> {
-        if self.err == 0 {
-            return Ok(());
-        }
-        Err(Halt::Stop(Stop {
+    /// The stop these faults end the search with
+    pub(crate) fn stop(self) -> Stop {
+        Stop {
             err: self.err,
             inv: self.inv,
-        }))
+        }
     }
 }
 
@@ -188,9 +192,11 @@ pub(crate) trait Engine {
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()>;
 }
 
-/// Why the level loop ended early: a fault of the spec, or a failure of the checker
+/// Why the level loop ended early: a fault of the spec, found by the level that the totals
+/// count to its end, as the plain search counts the level it stops after, or a failure of the
+/// checker
 enum Halt {
-    Stop(Stop),
+    Stop(Faults),
     Fail(eyre::Report),
 }
 
@@ -1002,8 +1008,10 @@ pub(crate) enum Searched {
         /// `[depth, states, new states, ms]` per level, when asked for
         levels: Vec<Value>,
     },
-    /// The spec failed: a violated invariant, a deadlock, an encoding overflow
-    Stopped(Stop),
+    /// The spec failed: a violated invariant, a deadlock, an encoding overflow, a PROPERTY's
+    /// initial-state or `[][A]_v` conjunct. The totals count the level that failed to its end,
+    /// its new states included
+    Stopped { faults: Faults, totals: Totals },
 }
 
 /// Whether more of a level's misses may follow a batch
@@ -1044,6 +1052,9 @@ struct Search<'e, E: Engine> {
     init_faults: Faults,
     /// `Shape::orbits`
     orbits: bool,
+    /// New states the level found so far, the ones a failing level keeps out of the next one
+    /// included
+    found: u64,
     /// The write that failed while a level whose errors already stop the run kept its new
     /// states in the visited set, after which the level can no longer tell a new state from
     /// a copy, so it reports the failures it found before
@@ -1088,6 +1099,7 @@ pub(crate) fn search<E: Engine>(
         levels: levels.then(Vec::new),
         init_faults: shape.init_faults,
         orbits: shape.orbits,
+        found: 0,
         blind: None,
         eng,
     };
@@ -1095,7 +1107,12 @@ pub(crate) fn search<E: Engine>(
     let mut tot = Totals::default();
     match s.run(shape, &mut tot) {
         Ok(()) => {}
-        Err(Halt::Stop(stop)) => return Ok(Searched::Stopped(stop)),
+        Err(Halt::Stop(faults)) => {
+            return Ok(Searched::Stopped {
+                faults,
+                totals: tot,
+            });
+        }
         Err(Halt::Fail(e)) => return Err(e),
     }
 
@@ -1119,33 +1136,28 @@ impl<E: Engine> Search<'_, E> {
         let mut cur = Frontier::new(w, self.chunk);
         cur.push(&mut self.store, shape.init)?;
         cur.seal(&mut self.store)?;
-        let (c, mut cur) = self.level(cur, true)?;
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         tot.gen_all += shape.init_generated;
-        tot.gen_in += c.gen_in;
-        tot.distinct += cur.states;
+        let mut cur = self.level(cur, true, tot)?;
         while cur.states > 0 {
             tot.depth += 1;
             tot.widest = tot.widest.max(cur.states);
             self.depth = tot.depth;
-            let (c, next) = self.level(cur, false)?;
-            tot.gen_all += c.gen_all;
-            tot.gen_in += c.gen_in;
-            tot.distinct += next.states;
-            cur = next;
+            cur = self.level(cur, false, tot)?;
         }
         Ok(())
     }
 
-    /// Expands every state of `cur`, a level at `self.depth`; what the expansion counted and
-    /// the next level. A level's errors are reported once all of it has run, as the plain
-    /// search reports them
-    fn level(&mut self, mut cur: Frontier, seed: bool) -> Result<(Counts, Frontier), Halt> {
+    /// Expands every state of `cur`, a level at `self.depth`, adding what the expansion
+    /// counted and the new states it found to `tot`; the next level. A level's errors are
+    /// reported once all of it has run, as the plain search reports them
+    fn level(&mut self, mut cur: Frontier, seed: bool, tot: &mut Totals) -> Result<Frontier, Halt> {
         let t = Instant::now();
         let width = cur.states;
         let mut next = Frontier::new(self.eng.words(), self.chunk);
         let mut acc = Counts::default();
         let mut misses = Misses::default();
+        self.found = 0;
         if seed {
             acc.expand.add(self.init_faults);
         }
@@ -1162,10 +1174,19 @@ impl<E: Engine> Search<'_, E> {
                 "warning: a spill write failed once the level had already failed ({e:#}), so the level's later states went unchecked and TLC may report another of its failures"
             );
         }
-        acc.expand.stop()?;
+        // the seed level's generated count is Init's, which the caller adds
+        if !seed {
+            tot.gen_all += acc.gen_all;
+        }
+        tot.gen_in += acc.gen_in;
+        if acc.expand.err != 0 {
+            tot.distinct += self.found;
+            return Err(Halt::Stop(acc.expand));
+        }
         if let Some(l) = self.full.take() {
             return Err(Halt::Fail(l.into()));
         }
+        tot.distinct += next.states;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
         if let Some(l) = &mut self.levels {
@@ -1177,7 +1198,7 @@ impl<E: Engine> Search<'_, E> {
             l.push(json!([self.depth, width, next.states, ms]));
         }
 
-        Ok((acc, next))
+        Ok(next)
     }
 
     /// Expands one chunk in spans of `span` states, running a span again in halves when the
@@ -1292,6 +1313,7 @@ impl<E: Engine> Search<'_, E> {
 
         let w = self.eng.words();
         let fresh = keep.iter().filter(|&&k| k).count();
+        self.found += fresh as u64;
         let (mut words, mut fps) = (Vec::with_capacity(fresh * w), Vec::with_capacity(fresh));
         for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
             words.extend_from_slice(&m.words[i * w..(i + 1) * w]);
@@ -1612,6 +1634,7 @@ mod tests {
                     f.add(Faults {
                         err: ERR_INVARIANT,
                         inv: code,
+                        act: None,
                     });
                 }
             }
@@ -1694,7 +1717,7 @@ mod tests {
         eng.failing_writes = true;
         let cfg = spill_to("blind");
         let searched = search(&mut eng, &shape(&init, true), Some(&cfg), 2, false).expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { faults: stop, .. } = searched else {
             panic!("the search should stop on the invariant");
         };
         assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
@@ -1771,7 +1794,7 @@ mod tests {
             false,
         )
         .expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { faults: stop, .. } = searched else {
             panic!("the search should stop on the deadlock");
         };
         assert_eq!(stop.err, ERR_DEADLOCK);
@@ -1805,12 +1828,55 @@ mod tests {
         let cfg = spill_to("last-batch");
         let searched =
             search(&mut eng, &shape(&[1 << 8 | 5], true), Some(&cfg), 2, false).expect("search");
-        let Searched::Stopped(stop) = searched else {
+        let Searched::Stopped { faults: stop, .. } = searched else {
             panic!("the search should stop on the invariant");
         };
         assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
         assert_eq!(eng.checked, [2000]);
         assert_eq!((eng.inserts, eng.flushes), (0, 0));
+    }
+
+    /// A search that stops counts the level that failed to its end, its new states included,
+    /// as the plain search counts the level it stops after: TLC's counts at a violation
+    #[test]
+    fn a_stop_counts_its_level_to_the_end() {
+        // Init seeds two states; at depth 1 the first has two successors that hold and the
+        // second two that fail invariant 1
+        fn succ(s: u64) -> Range<u64> {
+            match s >> 40 {
+                1 => (s & 0xff) * 10..(s & 0xff) * 10 + 2,
+                _ => 0..2,
+            }
+        }
+        let cfg = spill_to("stop-totals");
+        for spill in [None, Some(&cfg)] {
+            let mut eng = Mock::new(succ, 4096);
+            let searched =
+                search(&mut eng, &shape(&[1 << 8], false), spill, 2, false).expect("search");
+            let Searched::Stopped { faults, totals } = searched else {
+                panic!("the search should stop on the invariant");
+            };
+            assert_eq!((faults.err, faults.inv), (ERR_INVARIANT, 1));
+            assert_eq!(
+                (totals.depth, totals.distinct, totals.gen_all, totals.gen_in),
+                (1, 2 + 4, 1 + 4, 2 + 4),
+                "{spill:?}"
+            );
+        }
+    }
+
+    /// The least and greatest failing step keys of a level's spans are the level's
+    #[test]
+    fn faults_keep_the_widest_step_keys() {
+        let mut f = Faults::default();
+        for act in [None, Some((7, 9)), None, Some((3, 5)), Some((8, 12))] {
+            f.add(Faults {
+                err: 0,
+                inv: 0,
+                act,
+            });
+        }
+        assert_eq!(f.act, Some((3, 12)));
     }
 
     #[test]

@@ -17,8 +17,9 @@ use eyre::{Result, bail, eyre};
 use serde_json::Value;
 
 use crate::bfs::{
-    Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2,
-    STATS_WORDS, Totals, bytes_of, checks_pruned, init_pruned_stop, read_stats, state_bytes,
+    Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_INIT_PROPERTY, ERR_STEP_PROPERTY,
+    ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, PropFail, STATS_WORDS, Totals, bytes_of,
+    checks_pruned, init_pruned_stop, read_stats, state_bytes,
 };
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
 use crate::spill::{
@@ -84,7 +85,12 @@ pub struct Outcome {
     pub spill: Option<Value>,
     /// `[depth, states, new states, ms]` per level when `levels` was asked for
     pub per_level: Vec<Value>,
+    /// What stopped the search, a PROPERTY's conjunct included (`bfs::ERR_PROPERTY`); the
+    /// totals then count the level that failed to its end
     pub stop: Option<Stop>,
+    /// For a model with `Model::step_props`, which of the PROPERTIES' conjuncts failed, as the
+    /// plain search's `bfs::Outcome::props` says
+    pub props: Option<PropFail>,
     pub opts: Options,
 }
 
@@ -137,6 +143,15 @@ struct Metal<'g> {
     ordered: bool,
     /// A state with no successor is a deadlock: the model's `check_deadlock`
     deadlock: bool,
+    /// The kernels check the PROPERTIES' initial-state and `[][A]_v` conjuncts
+    /// (`Model::step_props`): the seed writes each initial state's key to `init_keys`
+    props: bool,
+    init_keys: Buffer,
+    /// Init's states' keys, in Init's order, as the seed level's spans wrote them
+    keys: Vec<u32>,
+    /// The level table was cleared while the seed level ran, so under a SYMMETRY a member of
+    /// an orbit seeded after the clear has a key of its own though an earlier one was kept
+    seed_cleared: bool,
     /// Level-table keys added since it was last cleared
     fill: u64,
     threads: usize,
@@ -226,6 +241,17 @@ impl<'g> Metal<'g> {
             group,
             ordered: model.meta.symmetry,
             deadlock: model.meta.check_deadlock,
+            props: model.step_props().is_some(),
+            init_keys: gpu.buffer(
+                if model.step_props().is_some() {
+                    usize::try_from(opts.chunk)? * 4
+                } else {
+                    4
+                },
+                "initial state keys",
+            )?,
+            keys: Vec::new(),
+            seed_cleared: false,
             fill: 0,
             threads,
             gpu_s: 0.0,
@@ -264,6 +290,14 @@ impl<'g> Metal<'g> {
         self.zero(|m| &m.level)?;
         self.fill = 0;
         Ok(())
+    }
+
+    /// Appends the keys the seed wrote for the `n` initial states of the span it ran
+    fn keep_keys(&mut self, n: usize) {
+        // SAFETY: the seed's command buffer finished and wrote one key for each of the span's
+        // states, at most a chunk, which `init_keys` holds
+        self.keys
+            .extend_from_slice(unsafe { self.init_keys.slice::<u32>(n) });
     }
 }
 
@@ -314,10 +348,22 @@ impl Engine for Metal<'_> {
             Arg::Bytes(args.bytes()),
             Arg::Buf(&self.ctl),
         ];
+        // the seed's arguments: the level's first six, and with the PROPERTIES' conjuncts the
+        // initial states' keys
+        let seed_args = [
+            Arg::Buf(&self.cur),
+            Arg::Buf(&self.cand),
+            Arg::Buf(&self.cand_len),
+            Arg::Buf(&self.level),
+            Arg::Buf(&self.stats),
+            Arg::Bytes(args.bytes()),
+            Arg::Buf(&self.init_keys),
+        ];
+        let seed_args = &seed_args[..if self.props { 7 } else { 6 }];
         if seed && self.ordered {
-            b.dispatch(&self.seed_ordered, &level_args[..6], 1, 1);
+            b.dispatch(&self.seed_ordered, seed_args, 1, 1);
         } else if seed {
-            b.dispatch(&self.seed, &level_args[..6], n, self.group);
+            b.dispatch(&self.seed, seed_args, n, self.group);
         } else {
             b.dispatch(&self.expand, &level_args, n, self.group);
         }
@@ -356,14 +402,19 @@ impl Engine for Metal<'_> {
             // the expansion added keys to the level table for candidates it could not keep
             let stale = self.fill > 0;
             self.clear_level()?;
+            self.seed_cleared |= seed;
             if stale && st.err & ERR_TABLE_FULL != 0 {
                 // earlier spans' keys took the room, so the span may fit the empty table
                 return self.expand(words, seed, out);
             }
             // a state that cannot run in parts ends the run, and the successors the buffer kept
             // that the hot tier lacks go to the tier as misses, whose failed invariants outrank
-            // the overflow
+            // the overflow. A step's PROPERTY key does not, as the table that filled cut the
+            // checks of its later steps short; an initial state's key is its own
             if n == 1 {
+                if seed && self.props {
+                    self.keep_keys(1);
+                }
                 let keep = n_cand.min(self.cands) as u32;
                 if keep > 0 {
                     // SAFETY: no command buffer is queued
@@ -405,13 +456,17 @@ impl Engine for Metal<'_> {
             };
             return Ok(Expanded::Overflow(
                 Faults {
-                    err: st.err & SPEC_ERRS,
+                    err: st.err & (SPEC_ERRS | ERR_INIT_PROPERTY),
                     inv: st.inv,
+                    act: None,
                 },
                 full,
             ));
         }
 
+        if seed && self.props {
+            self.keep_keys(n as usize);
+        }
         self.fill += st.added;
         let c = Counts {
             gen_all: st.gen_all,
@@ -419,6 +474,7 @@ impl Engine for Metal<'_> {
             expand: Faults {
                 err: st.err,
                 inv: st.inv,
+                act: st.act.filter(|_| st.err & ERR_STEP_PROPERTY != 0),
             },
         };
         // SAFETY: the command buffer finished, and the filter wrote at most one miss a
@@ -431,6 +487,7 @@ impl Engine for Metal<'_> {
         }
         if self.fill > (1u64 << self.k) / 2 {
             self.clear_level()?;
+            self.seed_cleared |= seed;
         }
 
         Ok(Expanded::Done(c))
@@ -467,6 +524,7 @@ impl Engine for Metal<'_> {
             faults.add(Faults {
                 err: st.err,
                 inv: st.inv,
+                act: None,
             });
         }
         Ok(faults)
@@ -596,18 +654,34 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         init_faults: Faults {
             err: init_pruned.err,
             inv: init_pruned.inv,
+            act: None,
         },
         orbits: model.meta.symmetry,
     };
     let searched = spill::search(&mut eng, &shape, spill.as_ref(), threads, opts.levels)?;
     let seconds = start.elapsed().as_secs_f64();
-    let (totals, spill, per_level, stop) = match searched {
+    let (totals, spill, per_level, stop, props) = match searched {
         Searched::Done {
             totals,
             spill,
             levels,
-        } => (totals, spill, levels, None),
-        Searched::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
+        } => (totals, spill, levels, None, None),
+        Searched::Stopped { faults, totals } => {
+            let props = if faults.err & ERR_INIT_PROPERTY != 0 {
+                // under a SYMMETRY the seed keys only the member of an orbit it keeps, which a
+                // level table cleared mid-seed no longer tells
+                if eng.ordered && eng.seed_cleared {
+                    bail!(
+                        "checker error: the compact search cleared its level table while seeding Init's {} states, so it cannot tell which member of a SYMMETRY orbit it kept for an initial-state PROPERTY; rerun with a larger --slots",
+                        model.init_states()
+                    );
+                }
+                Some(PropFail::Init(std::mem::take(&mut eng.keys)))
+            } else {
+                faults.act.map(|(lo, hi)| PropFail::Step { lo, hi })
+            };
+            (totals, None, Vec::new(), Some(faults.stop()), props)
+        }
     };
     Ok(Outcome {
         totals,
@@ -620,6 +694,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         spill,
         per_level,
         stop,
+        props,
         opts: Options {
             group,
             ..opts.clone()

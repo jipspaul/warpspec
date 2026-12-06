@@ -2063,6 +2063,11 @@ impl WithModel for CpuBfs<'_> {
             }
 
             if compact.is_some() {
+                // PROPERTIES with only initial-state and `[][A]_v` conjuncts need no state graph,
+                // but this runner checks them in its pass: Metal's compact search checks them
+                if P::meta().live.checks.is_empty() {
+                    bail!("this runner checks the PROPERTIES' initial-state and [][A]_v conjuncts in its liveness pass, which keeps its own state graph; --compact needs --skip-liveness here, or --gpu on Metal, whose compact search checks them");
+                }
                 bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");
             }
 

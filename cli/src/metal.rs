@@ -245,7 +245,14 @@ pub fn run(
         if stop.err & !ERR_PROPERTY == 0
             && let Some(fail) = &out.props
         {
-            return props(model, &out, cap, fail, trace_limit, ran);
+            return props(
+                model,
+                summary(model, &out, cap),
+                out.totals.depth,
+                fail,
+                trace_limit,
+                ran,
+            );
         }
         let stop = warpspec_metal::Stop {
             err: stop.err & !ERR_PROPERTY,
@@ -280,8 +287,9 @@ fn summary(model: &Model, out: &bfs::Outcome, cap: u64) -> serde_json::Value {
     })
 }
 
-/// The verdict of the plain search `out` of a model with `Model::step_props`, stopped on the
-/// PROPERTIES' conjuncts as `fail` says and on nothing else, decided as the CPU runner's pass
+/// The verdict of a search of a model with `Model::step_props`, the plain one or the compact
+/// one, whose runner summary is `summary`, stopped after `depth` on the PROPERTIES' conjuncts
+/// as `fail` says and on nothing else, decided as the CPU runner's pass
 /// decides it (host/src/liveness.rs): on Init's states an atom's evaluation error first, then
 /// the first state in Init's order that fails a conjunct, and it the first conjunct in order;
 /// on a level's steps the first step in the order a one-worker search generates them, which
@@ -289,8 +297,8 @@ fn summary(model: &Model, out: &bfs::Outcome, cap: u64) -> serde_json::Value {
 /// `ran.behavior` for the trace, found within `trace_limit` states, None for `--no-trace`
 fn props(
     model: &Model,
-    out: &bfs::Outcome,
-    cap: u64,
+    mut summary: serde_json::Value,
+    depth: u64,
     fail: &PropFail,
     trace_limit: Option<u64>,
     mut ran: Ran,
@@ -298,7 +306,7 @@ fn props(
     let live = model
         .step_props()
         .expect("a model whose search checks its PROPERTIES");
-    let mut summary = summary(model, out, cap);
+    let stopped_at = depth;
     let to_cpu = |why: String| {
         Ok(Searched::Cpu(Blocker::new(
             Kind::Liveness,
@@ -358,13 +366,13 @@ fn props(
                     // and the trace search keeps the CPU runner's
                     Ok((path, k)) => {
                         let depth = path.states.len() as u64 - 1;
-                        if depth != out.totals.depth || !(lo..=hi).contains(&k) {
+                        if depth != stopped_at || !(lo..=hi).contains(&k) {
                             return to_cpu(format!(
                                 "the search stopped after depth {} on a step whose key is in {lo}..={hi}, \
                                  and the trace search in the CPU runner's order met its first failing step at \
                                  depth {depth} with key {k}, which a SYMMETRY that changes a [][A]_v \
                                  conjunct's value can cause",
-                                out.totals.depth
+                                stopped_at
                             ));
                         }
                         key = k;
@@ -378,7 +386,7 @@ fn props(
                     Err(why) => {
                         return to_cpu(format!(
                             "at depth {} steps fail different conjuncts, and the trace search that orders them failed: {why}",
-                            out.totals.depth
+                            stopped_at
                         ));
                     }
                 }
@@ -725,13 +733,16 @@ pub enum Compacted {
     /// The flags size buffers past what the GPU holds, so it did not start; the blocker names
     /// the flag when one alone is to blame
     TooLarge(Blocker),
+    /// It stopped on a PROPERTY's conjunct, but cannot tell which one TLC reports first
+    Cpu(Blocker),
 }
 
 /// Compiles `model` with the compact kernels and, unless `compile_only`, searches it with a
 /// compact set of `buckets` buckets, spilling past it when `spill` is given. `--frontier`
 /// sizes the candidate buffer (a frontier chunk is an eighth of it) and `--slots` the level
 /// table, four times the candidate buffer by default, so that device memory is fixed whatever
-/// the level width
+/// the level width. A model with `Model::step_props` has them checked as the plain search
+/// checks them, a failing step traced within `trace_limit` states, None for `--no-trace`
 pub fn run_compact(
     model: &Model,
     buckets: u64,
@@ -739,6 +750,7 @@ pub fn run_compact(
     frontier: Option<u64>,
     spill: Option<&Spill>,
     compile_only: bool,
+    trace_limit: Option<u64>,
 ) -> Result<Compacted, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     let gpu = MetalGpu::new().map_err(|e| Stop::new(StopKind::GpuUnavailable, format!("{e:#}")))?;
@@ -858,44 +870,9 @@ pub fn run_compact(
         }
     };
     let (compile_s, run_s) = (out.compile_s, out.setup_s + out.seconds);
-    if let Some(stop) = out.stop {
-        return Ok(Compacted::Ran(Ran {
-            success: false,
-            stdout: String::new(),
-            stderr: format!("Error: {}", model.meta.stop_message(&stop)),
-            stop: Some(stop),
-            compile_s,
-            run_s,
-            notes: Vec::new(),
-            lasso: None,
-            behavior: Vec::new(),
-            behavior_note: None,
-        }));
-    }
-
-    let t = out.totals;
-    let g = out.geo;
-    let secs = out.seconds.max(1e-9);
-    let summary = json!({
-        "spec": model.meta.name, "mode": "metal", "generated_model": true,
-        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(), "distinct": t.distinct,
-        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
-        "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
-        "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
-        "extra": {
-            "device": out.device, "level_slots": 1u64 << k, "chunk": opts.chunk,
-            "candidates": cands, "compile_s": out.compile_s, "setup_s": out.setup_s,
-            "gpu_s": out.gpu_s, "levels": out.per_level,
-            "compact": {
-                "buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(),
-                "bytes_per_state": g.bytes() as f64 / t.distinct.max(1) as f64,
-            },
-            "spill": out.spill,
-        },
-    });
-    Ok(Compacted::Ran(Ran {
-        success: true,
-        stdout: summary.to_string(),
+    let ran = Ran {
+        success: false,
+        stdout: String::new(),
         stderr: String::new(),
         stop: None,
         compile_s,
@@ -904,7 +881,60 @@ pub fn run_compact(
         lasso: None,
         behavior: Vec::new(),
         behavior_note: None,
+    };
+    if let Some(stop) = out.stop {
+        // a PROPERTY conjunct's failure ranks after every other stop of its level, as in the
+        // plain search
+        if stop.err & !ERR_PROPERTY == 0
+            && let Some(fail) = &out.props
+        {
+            let summary = compact_summary(model, &out, cands);
+            return match props(model, summary, out.totals.depth, fail, trace_limit, ran)? {
+                Searched::Ran(r) => Ok(Compacted::Ran(r)),
+                Searched::Cpu(b) => Ok(Compacted::Cpu(b)),
+            };
+        }
+        let stop = warpspec_metal::Stop {
+            err: stop.err & !ERR_PROPERTY,
+            inv: stop.inv,
+        };
+        return Ok(Compacted::Ran(Ran {
+            stderr: format!("Error: {}", model.meta.stop_message(&stop)),
+            stop: Some(stop),
+            ..ran
+        }));
+    }
+
+    Ok(Compacted::Ran(Ran {
+        success: true,
+        stdout: compact_summary(model, &out, cands).to_string(),
+        ..ran
     }))
+}
+
+/// The runner's JSON summary of the compact search `out`, with a candidate buffer of `cands`
+/// states
+fn compact_summary(model: &Model, out: &compact::Outcome, cands: u64) -> serde_json::Value {
+    let t = out.totals;
+    let g = out.geo;
+    let secs = out.seconds.max(1e-9);
+    json!({
+        "spec": model.meta.name, "mode": "metal", "generated_model": true,
+        "state_bytes": 8 * model.meta.words as u64, "init": model.init_states(), "distinct": t.distinct,
+        "generated_all": t.gen_all, "generated_in_model": t.gen_in,
+        "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
+        "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
+        "extra": {
+            "device": out.device, "level_slots": 1u64 << out.opts.level_slots_log2,
+            "chunk": out.opts.chunk, "candidates": cands, "compile_s": out.compile_s,
+            "setup_s": out.setup_s, "gpu_s": out.gpu_s, "levels": out.per_level,
+            "compact": {
+                "buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes(),
+                "bytes_per_state": g.bytes() as f64 / t.distinct.max(1) as f64,
+            },
+            "spill": out.spill,
+        },
+    })
 }
 
 /// The hint that names `--spill` when the search would keep only what the GPU holds
@@ -1205,8 +1235,9 @@ pub fn stage(
                 ),
             );
         }
-        // the CPU runner refuses this too, so the CPU is no way out
-        Some(Liveness::Lowered(_)) if opts.compact.is_some() => {
+        // the CPU runner refuses this too, so the CPU is no way out. PROPERTIES whose conjuncts
+        // are all initial-state and `[][A]_v` ones need no pass: the compact search checks them
+        Some(Liveness::Lowered(_)) if opts.compact.is_some() && model.step_props().is_none() => {
             return Err(Stop::new(
                 StopKind::Usage,
                 "--compact keeps no state graph, and the liveness pass the cfg's PROPERTIES need keeps its own",
@@ -1225,9 +1256,12 @@ pub fn stage(
             opts.frontier,
             opts.spill.as_ref(),
             opts.build_only,
+            (!opts.no_trace).then(|| opts.trace_limit.unwrap_or(DEFAULT_LIMIT)),
         ) {
             Ok(Compacted::Ran(r)) => Ok(r),
             Ok(Compacted::Limit(stop)) => return Err(stop),
+            // which PROPERTY TLC reports first: the CPU checks it whole
+            Ok(Compacted::Cpu(b)) => return off(report, b),
             // the GPU's limit alone, as for the plain search below
             Ok(Compacted::TooLarge(b)) => {
                 off_gpu(opts, report, Gpu::Metal, vec![b])?;

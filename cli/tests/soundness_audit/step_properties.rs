@@ -1,6 +1,7 @@
 //! PROPERTIES whose conjuncts are all initial-state predicates and `[][A]_v` formulas need no
 //! liveness pass: the CPU runner checks them in its search, by orbits under SYMMETRY as TLC
-//! does, and Metal's search checks them too (msl/props.metal). Both must give TLC's verdict,
+//! does, and Metal's search checks them too (msl/props.metal), its compact search under
+//! `--compact` and `--spill` included. Each must give TLC's verdict,
 //! property and trace: the first failing step in the order a one-worker search generates
 //! steps, to a state seen before or not, behind any invariant or deadlock of the same level;
 //! an initial state's failure before any step's. The counts are warpspec's at a stop, the
@@ -67,14 +68,24 @@ Mid == x < 2
 ====
 ";
 
-/// The flags of each engine a case runs on: the CPU backends, and Metal where it is built
-fn engines() -> Vec<(String, Vec<&'static str>)> {
-    let mut all: Vec<(String, Vec<&str>)> = BACKENDS
+/// The flags of each engine a case runs on: the CPU backends, and Metal where it is built, its
+/// plain search, its compact one and the compact one spilling under `spill`
+fn engines(spill: &str) -> Vec<(String, Vec<String>)> {
+    let flags = |f: &[&str]| f.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut all: Vec<(String, Vec<String>)> = BACKENDS
         .iter()
-        .map(|b| (b.to_string(), vec!["--cpu", "--cpu-backend", b]))
+        .map(|b| (b.to_string(), flags(&["--cpu", "--cpu-backend", b])))
         .collect();
     if cfg!(all(target_os = "macos", feature = "metal")) {
-        all.push(("metal".into(), vec!["--gpu"]));
+        all.push(("metal".into(), flags(&["--gpu"])));
+        all.push((
+            "metal-compact".into(),
+            flags(&["--gpu", "--compact", "4096"]),
+        ));
+        all.push((
+            "metal-spill".into(),
+            flags(&["--gpu", "--compact", "4096", "--spill", spill]),
+        ));
     }
     all
 }
@@ -83,14 +94,15 @@ fn engines() -> Vec<(String, Vec<&'static str>)> {
 /// itself, with no fallback to the CPU, which renders only the trace of a step that fails to
 /// evaluate, as for the liveness pass's (`traced` false)
 fn each(tla: &str, cfg: &str, traced: bool) -> Vec<(String, Option<i32>, Value)> {
-    engines()
+    let spill = std::path::Path::new(tla).with_file_name("spill");
+    engines(spill.to_str().expect("a UTF-8 path"))
         .into_iter()
         .map(|(name, flags)| {
             let mut args = vec!["check", tla, cfg, "--json"];
-            args.extend(flags);
+            args.extend(flags.iter().map(String::as_str));
             let out = run(&args);
             let v = json(&out);
-            if name == "metal" {
+            if name.starts_with("metal") {
                 assert_eq!(v["gpu_ineligible"], Value::Null, "{name}: {v}");
                 if traced {
                     assert_eq!(v["backend"], "metal", "{name}: {v}");
@@ -218,7 +230,20 @@ fn the_first_failing_step_names_the_property() {
             message.contains("Evaluating action property PErrX failed"),
             "{name}: {v}"
         );
-        assert_eq!(steps(&v), xs(2), "{name}: {v}");
+        if name == "metal-compact" || name == "metal-spill" {
+            // the CPU runner, which renders such a step's trace, checks PROPERTIES in its
+            // liveness pass, which --compact leaves out: the verdict stands without the trace
+            let notes = v["notes"].to_string();
+            assert!(
+                notes.contains(
+                    "no counterexample trace: the CPU runner, rerun for it, stopped first"
+                ),
+                "{name}: {v}"
+            );
+            assert_eq!(v["trace"], Value::Null, "{name}: {v}");
+        } else {
+            assert_eq!(steps(&v), xs(2), "{name}: {v}");
+        }
     }
 }
 

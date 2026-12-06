@@ -5,6 +5,7 @@
 ### Backends and performance
 
 - Metal checks initial-state and `[][A]_v` `PROPERTIES` in its search, with no liveness pass and its memory, and under a `SYMMETRY` too, with TLC's verdict, property and trace.
+- Metal's `--compact` and `--spill` check initial-state and `[][A]_v` `PROPERTIES` too, with the plain search's exit code, property and trace, so a model with such properties no longer needs `--skip-liveness` there.
 - NVIDIA GPUs check liveness `PROPERTIES` and initial-state and `[][A]_v` properties with the default direct PTX kernels. Some models, such as one with a `SYMMETRY` or kernels NVRTC builds, still go to the CPU, with a note.
 - Metal and CUDA check the states a `CONSTRAINT` or `ACTION_CONSTRAINT` prunes, as TLC does, instead of falling back to the CPU, and CUDA traces violations on the GPU, as Metal does.
 - `--simulate` on NVIDIA GPUs no longer needs NVRTC, and `--no-deadlock` runs on the GPU instead of the CPU.

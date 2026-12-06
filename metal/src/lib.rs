@@ -149,11 +149,12 @@ impl Model {
     }
 
     /// The BFS program with invariants deferred to `ws_ccheck` and the compact set's kernels
-    /// after the BFS kernels; the PROPERTIES' conjuncts unchecked, as the check refuses
-    /// `--compact` for a model with any
+    /// after the BFS kernels; a model with `step_props` gets them checked as the plain search
+    /// checks them, and the check refuses `--compact` for one whose PROPERTIES need the
+    /// liveness pass
     pub fn compact_source(&self) -> String {
         let mut s = String::from("#define WS_DEFER_INV 1\n");
-        s.push_str(&self.program(KERNELS, false));
+        s.push_str(&self.program(KERNELS, true));
         s.push('\n');
         s.push_str(COMPACT_KERNELS);
         s
