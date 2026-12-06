@@ -149,6 +149,8 @@ struct DevSink {
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
+    // whether Next generated a successor of the state being expanded, a pruned one included
+    bool moved;
 #ifdef WS_STEP_PROPS
     // whether `cur` is a state whose steps are checked, which Init's states are not
     uint stepping;
@@ -160,6 +162,7 @@ struct DevSink {
 
     void generated() {
         gen_all += 1;
+        moved = true;
     }
 
     void overflow() {
@@ -273,6 +276,7 @@ inline DevSink ws_sink(device atomic_uint* table, device ulong* next, device ato
     s.added = 0;
     s.err = 0;
     s.inv = 0;
+    s.moved = false;
 #ifdef WS_STEP_PROPS
     s.stepping = 0;
     s.act_lo = 0xffffffffu;
@@ -397,7 +401,11 @@ kernel void ws_expand(
         sink.stepping = 1;
         sink.cur = s;
 #endif
-        if (successors(s, sink) == 0 && a.deadlock != 0) {
+        // a deadlock is a state Next generates no successor from, which the sink saw: Metal
+        // has returned 0 from `successors` for a state whose successors that same call emitted,
+        // now and then on a large model, so its count is not read
+        successors(s, sink);
+        if (!sink.moved && a.deadlock != 0) {
             sink.err |= ERR_DEADLOCK;
         }
     }

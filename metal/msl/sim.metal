@@ -129,7 +129,7 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     k.code = 0;
     k.pcode = 0;
     k.ovf = false;
-    uint n = successors(s, k);
+    successors(s, k);
     w.rng = k.rng;
     w.generated += ulong(k.gen);
     // the lowest code over the kept successors and the pruned ones, a kept one first on a tie
@@ -144,8 +144,10 @@ inline uint ws_sim_step(thread State& s, thread Walk& w, bool deadlock) {
     }
     // a successor that failed to evaluate leaves the expansion unknown, so no successor kept
     // is no deadlock then; TLC's simulator reports one where the CONSTRAINT prunes them all,
-    // unless a pruned one failed a check first
-    if ((n == 0 || k.kept == 0) && !k.ovf && !pruned_bad && deadlock) {
+    // unless a pruned one failed a check first. No successor generated keeps none, so the
+    // count `successors` returns, which Metal has given as 0 for a state it expanded (as
+    // bfs.metal's ws_expand says), is not read
+    if (k.kept == 0 && !k.ovf && !pruned_bad && deadlock) {
         err |= SIM_ERR_DEADLOCK;
     }
     if (err != 0) {

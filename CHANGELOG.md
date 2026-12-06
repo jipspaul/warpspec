@@ -56,6 +56,7 @@
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 - A record variable holding records of different fields, such as `[id |-> 0]` and `[id |-> 1, ok |-> TRUE]`, stored where Init gave records of one shape, generates instead of stopping with "expected an aggregate".
+- Metal no longer reports a deadlock TLC does not find, now and then, on a large model, nor stops its liveness pass with "the liveness recording outgrew the safety search's sizes" after one: a state is deadlocked when Next generated no successor of it, as its search saw, instead of when the count Metal returned for it was 0.
 
 ## [0.2.1] - 2026-12-03
 

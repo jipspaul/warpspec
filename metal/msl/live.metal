@@ -95,6 +95,8 @@ struct LiveSink {
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
+    // whether Next generated a successor of the state being expanded, a pruned one included
+    bool moved;
     uint act_min;
     uint act_max;
     uint step_min;
@@ -104,6 +106,7 @@ struct LiveSink {
 
     void generated() {
         gen_all += 1;
+        moved = true;
     }
 
     void overflow() {
@@ -240,6 +243,7 @@ inline LiveSink lv_sink(
     s.gen_in = 0;
     s.err = 0;
     s.inv = 0;
+    s.moved = false;
     s.act_min = 0xffffffffu;
     s.act_max = 0;
     s.step_min = 0xffffffffu;
@@ -318,7 +322,9 @@ kernel void lv_expand(
         sink.cur_id = id;
         sink.cur = s;
         sink.stutter();
-        if (successors(s, sink) == 0 && a.deadlock != 0) {
+        // read off the sink, not `successors`' count, as ws_expand does
+        successors(s, sink);
+        if (!sink.moved && a.deadlock != 0) {
             sink.err |= ERR_DEADLOCK;
         }
     }

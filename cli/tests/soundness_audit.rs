@@ -28,3 +28,6 @@ mod same_level;
 
 #[path = "soundness_audit/step_properties.rs"]
 mod step_properties;
+
+#[path = "soundness_audit/deadlocks.rs"]
+mod deadlocks;
