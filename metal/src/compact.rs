@@ -54,6 +54,8 @@ pub struct Options {
     /// Print each level's size and time on stderr
     pub levels: bool,
     pub spill: Option<SpillOptions>,
+    /// Called after each frontier chunk, as the plain search's `bfs::Options::progress`
+    pub progress: Option<crate::bfs::Progress>,
 }
 
 impl Options {
@@ -657,6 +659,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             act: None,
         },
         orbits: model.meta.symmetry,
+        progress: opts.progress,
     };
     let searched = spill::search(&mut eng, &shape, spill.as_ref(), threads, opts.levels)?;
     let seconds = start.elapsed().as_secs_f64();
@@ -761,6 +764,7 @@ mod tests {
             group: 256,
             levels: false,
             spill: None,
+            progress: None,
         };
         let mut eng = Metal::new(&gpu, &lib, &m, &opts, 1).expect("engine");
         let words = eng.set.bytes / 8;
@@ -797,6 +801,7 @@ mod tests {
                 group: 256,
                 levels: false,
                 spill: None,
+                progress: None,
             };
             let mut eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
             let g = eng.g;

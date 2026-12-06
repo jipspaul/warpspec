@@ -43,6 +43,7 @@ fn opts(buckets: u64, cands: u64, spill: Option<(PathBuf, u64)>) -> Options {
             dir,
             ram: Some(ram),
         }),
+        progress: None,
     }
 }
 

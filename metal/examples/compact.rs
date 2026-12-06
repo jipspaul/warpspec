@@ -39,6 +39,7 @@ fn main() {
                     .filter(|s| !s.is_empty() && *s != "-")
                     .map(|s| s.parse().expect("bytes")),
             }),
+        progress: None,
     };
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../model/gen/{name}.rs"));
     let src = std::fs::read_to_string(&path).expect("read the model");

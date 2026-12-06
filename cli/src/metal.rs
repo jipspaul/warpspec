@@ -814,6 +814,7 @@ pub fn run_compact(
             dir: s.dir.clone(),
             ram: s.ram,
         }),
+        progress: crate::progress::gpu_hook(),
     };
     if cands > MAX_CANDS {
         return Ok(Compacted::TooLarge(
@@ -1750,6 +1751,7 @@ mod tests {
             group: GROUP,
             levels: false,
             spill: None,
+            progress: None,
         }
     }
 

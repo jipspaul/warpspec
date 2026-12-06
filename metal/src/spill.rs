@@ -996,6 +996,9 @@ pub(crate) struct Shape<'a> {
     /// Whether a fingerprint stands for a SYMMETRY orbit rather than one state, so that a
     /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
     pub orbits: bool,
+    /// Called after each frontier chunk with the depth, the states generated and distinct so
+    /// far, and the states left to expand
+    pub progress: Option<crate::bfs::Progress>,
 }
 
 /// How a search ended
@@ -1055,6 +1058,8 @@ struct Search<'e, E: Engine> {
     /// New states the level found so far, the ones a failing level keeps out of the next one
     /// included
     found: u64,
+    /// `Shape::progress`
+    progress: Option<crate::bfs::Progress>,
     /// The write that failed while a level whose errors already stop the run kept its new
     /// states in the visited set, after which the level can no longer tell a new state from
     /// a copy, so it reports the failures it found before
@@ -1100,6 +1105,7 @@ pub(crate) fn search<E: Engine>(
         init_faults: shape.init_faults,
         orbits: shape.orbits,
         found: 0,
+        progress: shape.progress,
         blind: None,
         eng,
     };
@@ -1161,8 +1167,20 @@ impl<E: Engine> Search<'_, E> {
         if seed {
             acc.expand.add(self.init_faults);
         }
+        let mut done = 0;
         while let Some(words) = cur.pop(&mut self.store)? {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
+            done += (words.len() / self.eng.words()) as u64;
+            if let Some(p) = self.progress {
+                // the seed level's generated count is Init's, which the caller added
+                let gen_all = if seed { 0 } else { acc.gen_all };
+                p(
+                    self.depth,
+                    tot.gen_all + gen_all,
+                    tot.distinct + self.found,
+                    width - done + next.states,
+                );
+            }
         }
 
         // the last misses' invariants count among the level's errors, which are settled before
@@ -1672,6 +1690,7 @@ mod tests {
             init_generated: init.len() as u64,
             init_faults: Faults::default(),
             orbits,
+            progress: None,
         }
     }
 
@@ -1863,6 +1882,37 @@ mod tests {
                 "{spill:?}"
             );
         }
+    }
+
+    /// The progress hook hears of each chunk as it is expanded, with the level's depth and the
+    /// generated count so far, Init's as TLC counts it included
+    #[test]
+    fn progress_follows_the_levels() {
+        static SEEN: std::sync::Mutex<Vec<(u64, u64, u64, u64)>> =
+            std::sync::Mutex::new(Vec::new());
+        fn hook(depth: u64, generated: u64, distinct: u64, queue: u64) {
+            SEEN.lock()
+                .unwrap()
+                .push((depth, generated, distinct, queue));
+        }
+        fn succ(s: u64) -> Range<u64> {
+            match s >> 40 {
+                1 => (s & 0xff) * 10..(s & 0xff) * 10 + 2,
+                _ => 0..2,
+            }
+        }
+        let mut eng = Mock::new(succ, 4096);
+        let mut sh = shape(&[1 << 8], false);
+        sh.progress = Some(hook);
+        let searched = search(&mut eng, &sh, None, 2, false).expect("search");
+        assert!(matches!(searched, Searched::Stopped { .. }));
+        let seen = SEEN.lock().unwrap().clone();
+        // the seed level's chunk, Init's one state counted, then depth 1's, whose two states
+        // generated four successors
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!((seen[0].0, seen[0].1, seen[0].3), (0, 1, 0));
+        assert_eq!((seen[1].0, seen[1].1, seen[1].3), (1, 1 + 4, 0));
+        assert!(seen[1].2 >= 2, "{seen:?}");
     }
 
     /// The least and greatest failing step keys of a level's spans are the level's

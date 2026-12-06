@@ -302,9 +302,10 @@ struct GeneratorFlags {
     /// runs; `check` sets it itself when a successor is cut short at the cap
     #[arg(long)]
     seq_cap_room: bool,
-    /// Skip liveness, action and initial-state PROPERTY checks (required for --compact, and
-    /// for --gpu on NVIDIA when NVRTC builds the kernels; Metal and the direct PTX build check
-    /// them on the GPU)
+    /// Skip liveness, action and initial-state PROPERTY checks (required for --compact when a
+    /// PROPERTY needs the liveness pass, or on the CPU for any PROPERTY, and for --gpu on
+    /// NVIDIA when NVRTC builds the kernels; Metal and the direct PTX build check them on the
+    /// GPU, and Metal's --compact checks action and initial-state ones)
     #[arg(long)]
     skip_liveness: bool,
     /// The most MB of generated code before the generator refuses the model (and before it
